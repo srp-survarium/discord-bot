@@ -185,9 +185,6 @@ pub fn activity_name(stats: Option<Stats>) -> String {
         let label = if matches == 1 { "match" } else { "matches" };
         parts.push(format!("{matches} {label}"));
     }
-    if let Some(queued) = stats.queued {
-        parts.push(format!("{queued} queued"));
-    }
     parts.join(" · ")
 }
 
@@ -207,17 +204,14 @@ mod tests {
             matches: Some(2),
             queued: Some(1),
         };
-        assert_eq!(
-            activity_name(Some(stats)),
-            "9 online · 2 matches · 1 queued"
-        );
+        assert_eq!(activity_name(Some(stats)), "9 online · 2 matches");
         assert_eq!(
             activity_name(Some(Stats {
                 matches: Some(1),
                 queued: Some(0),
                 ..stats
             })),
-            "9 online · 1 match · 0 queued"
+            "9 online · 1 match"
         );
         assert_eq!(
             activity_name(Some(Stats {
@@ -226,7 +220,7 @@ mod tests {
                 queued: Some(0),
                 ..stats
             })),
-            "0 online · 0 matches · 0 queued"
+            "0 online · 0 matches"
         );
         assert_eq!(
             activity_name(Some(Stats {

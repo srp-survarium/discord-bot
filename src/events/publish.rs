@@ -74,7 +74,6 @@ mod tests {
 
     fn upcoming(when: When) -> Upcoming {
         Upcoming {
-            name: "Game night".into(),
             when,
             signed_up: 12,
         }

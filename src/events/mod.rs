@@ -52,76 +52,49 @@ pub enum When {
 }
 
 impl When {
-    /// A countdown, since these texts are the same in every time zone.
-    /// `spell` writes the seconds left.
-    fn text(self, now: i64, spell: fn(i64) -> String) -> String {
-        match self {
-            Self::Starts(start) if start > now => format!("in {}", spell(start - now)),
-            _ => "now".into(),
+    /// A countdown, since these texts are the same in every time zone, in
+    /// whole hours (then days): "in 4 h", "in 1 h" down to half an hour,
+    /// "in <30 min", "now". Discord allows a channel's name few changes, so
+    /// it changes when the hour does and a rename is free for a sign-up.
+    fn text(self, now: i64) -> String {
+        let Self::Starts(start) = self else {
+            return "now".into();
+        };
+        match (start - now + 59) / 60 {
+            ..=0 => "now".into(),
+            1..30 => "in <30 min".into(),
+            minutes @ 30..2880 => format!("in {} h", (minutes + 30) / 60),
+            minutes => format!("in {} d", (minutes + 720) / 1440),
         }
-    }
-}
-
-fn spell(minutes: i64) -> String {
-    match (minutes / 1440, minutes % 1440 / 60, minutes % 60) {
-        (0, 0, m) => format!("{m} min"),
-        (0, h, 0) => format!("{h} h"),
-        (0, h, m) => format!("{h} h {m} min"),
-        (d, 0, _) => format!("{d} d"),
-        (d, h, _) => format!("{d} d {h} h"),
-    }
-}
-
-/// To the minute, rounded up.
-fn exact(seconds: i64) -> String {
-    spell((seconds + 59) / 60)
-}
-
-/// For a channel's name, of which Discord allows few changes: whole hours
-/// (then days), so that it changes when the hour does and a rename is free
-/// for a sign-up to show at once.
-fn coarse(seconds: i64) -> String {
-    let minutes = (seconds + 59) / 60;
-    match minutes {
-        ..30 => "<30 min".into(),
-        30..2880 => format!("{} h", (minutes + 30) / 60),
-        _ => format!("{} d", (minutes + 720) / 1440),
     }
 }
 
 /// What is shown of the next event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Upcoming {
-    name: String,
     when: When,
     signed_up: u64,
 }
 
 impl Upcoming {
     #[cfg(test)]
-    pub fn starting(name: &str, start: i64, signed_up: u64) -> Self {
+    pub fn starting(start: i64, signed_up: u64) -> Self {
         Self {
-            name: name.into(),
             when: When::Starts(start),
             signed_up,
         }
     }
 
-    /// The activity's part: "Game night in 5 h 20 min · 12 signed up".
+    /// The activity's part: "in 5 h · 12 signed up".
     pub fn label(&self, now: i64) -> String {
-        let when = self.when.text(now, exact);
-        format!("{} {when} · {} signed up", self.name, self.signed_up)
+        format!("{} · {} signed up", self.when.text(now), self.signed_up)
     }
 }
 
 /// The event channel's name: "📅 in 5 h · 12 signed up".
 fn channel_name(next: Option<&Upcoming>, now: i64) -> String {
     match next {
-        Some(next) => format!(
-            "📅 {} · {} signed up",
-            next.when.text(now, coarse),
-            next.signed_up
-        ),
+        Some(next) => format!("📅 {}", next.label(now)),
         None => "📅 no event planned".into(),
     }
 }
@@ -279,7 +252,6 @@ impl Book {
             .chain(self.clicks.of(current.event.key))
             .collect();
         Some(Upcoming {
-            name: current.event.name.clone(),
             when: current.event.when,
             signed_up: people.len() as u64,
         })
@@ -612,11 +584,7 @@ mod tests {
     }
 
     fn upcoming(when: When, signed_up: u64) -> Upcoming {
-        Upcoming {
-            name: "Game night".into(),
-            when,
-            signed_up,
-        }
+        Upcoming { when, signed_up }
     }
 
     fn user(id: u64) -> UserId {
@@ -663,46 +631,24 @@ mod tests {
     }
 
     #[test]
-    fn the_activity_counts_down_to_the_minute_and_says_now_from_the_start_on() {
+    fn the_texts_count_down_by_the_hour_and_say_now_from_the_start_on() {
         let label = |left: i64| upcoming(When::Starts(1000 + left), 12).label(1000);
+        assert_eq!(label(4 * 86400 + 3600), "in 4 d · 12 signed up");
+        assert_eq!(label(47 * 3600 + 20 * 60), "in 47 h · 12 signed up");
+        assert_eq!(label(4 * 3600 + 29 * 60), "in 4 h · 12 signed up");
+        assert_eq!(label(3 * 3600 + 30 * 60), "in 4 h · 12 signed up");
+        assert_eq!(label(3 * 3600 + 29 * 60), "in 3 h · 12 signed up");
+        assert_eq!(label(90 * 60), "in 2 h · 12 signed up");
+        assert_eq!(label(89 * 60), "in 1 h · 12 signed up");
+        assert_eq!(label(30 * 60 - 1), "in 1 h · 12 signed up");
+        assert_eq!(label(29 * 60), "in <30 min · 12 signed up");
+        assert_eq!(label(1), "in <30 min · 12 signed up");
+        assert_eq!(label(0), "now · 12 signed up");
+        assert_eq!(label(-600), "now · 12 signed up");
+        assert_eq!(upcoming(When::Running, 0).label(1000), "now · 0 signed up");
         assert_eq!(
-            label(3 * 86400 + 4 * 3600 + 60),
-            "Game night in 3 d 4 h · 12 signed up"
-        );
-        assert_eq!(label(2 * 86400), "Game night in 2 d · 12 signed up");
-        assert_eq!(
-            label(5 * 3600 + 20 * 60),
-            "Game night in 5 h 20 min · 12 signed up"
-        );
-        assert_eq!(label(5 * 3600), "Game night in 5 h · 12 signed up");
-        assert_eq!(label(61), "Game night in 2 min · 12 signed up");
-        assert_eq!(label(1), "Game night in 1 min · 12 signed up");
-        assert_eq!(label(0), "Game night now · 12 signed up");
-        assert_eq!(label(-600), "Game night now · 12 signed up");
-        assert_eq!(
-            upcoming(When::Running, 0).label(1000),
-            "Game night now · 0 signed up"
-        );
-    }
-
-    #[test]
-    fn the_channel_counts_down_by_the_hour() {
-        let name = |left: i64| channel_name(Some(&upcoming(When::Starts(left), 12)), 0);
-        assert_eq!(name(4 * 86400 + 3600), "📅 in 4 d · 12 signed up");
-        assert_eq!(name(47 * 3600 + 20 * 60), "📅 in 47 h · 12 signed up");
-        assert_eq!(name(4 * 3600 + 29 * 60), "📅 in 4 h · 12 signed up");
-        assert_eq!(name(3 * 3600 + 30 * 60), "📅 in 4 h · 12 signed up");
-        assert_eq!(name(3 * 3600 + 29 * 60), "📅 in 3 h · 12 signed up");
-        assert_eq!(name(90 * 60), "📅 in 2 h · 12 signed up");
-        assert_eq!(name(89 * 60), "📅 in 1 h · 12 signed up");
-        assert_eq!(name(30 * 60), "📅 in 1 h · 12 signed up");
-        assert_eq!(name(30 * 60 - 1), "📅 in 1 h · 12 signed up");
-        assert_eq!(name(29 * 60), "📅 in <30 min · 12 signed up");
-        assert_eq!(name(1), "📅 in <30 min · 12 signed up");
-        assert_eq!(name(0), "📅 now · 12 signed up");
-        assert_eq!(
-            channel_name(Some(&upcoming(When::Running, 3)), 0),
-            "📅 now · 3 signed up"
+            channel_name(Some(&upcoming(When::Starts(3600), 3)), 0),
+            "📅 in 1 h · 3 signed up"
         );
         assert_eq!(channel_name(None, 0), "📅 no event planned");
     }

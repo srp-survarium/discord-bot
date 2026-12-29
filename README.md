@@ -62,8 +62,7 @@ ssh root@your-server journalctl -u discord-bot -f  # Follow the logs.
 The bot holds an event every day at one time, for an hour, and shows the
 running one, else the next:
 
-- in its activity, before the counts:
-  `Game night in 5 h 20 min · 12 signed up · 14 online · 2 matches`;
+- in its status, before the counts: `in 5 h · 12 signed up · 14 online · 2 matches`;
 - as the name of a voice channel in the sidebar: `📅 in 5 h · 12 signed up`.
 
 ```dotenv
@@ -99,10 +98,10 @@ bot **View Channel**, **Manage Channels**, **Connect**, **Move Members** and
 **Send Messages** on it; members need **View Channel** and **Connect**. Use a
 voice channel of its own: not a counter, not the voice-room entry channel.
 
-Discord allows a channel few renames, so the name counts down by the hour
-(`in 4 h`, `in 1 h`, `in <30 min`, `now`): it changes when the hour does, and
-a sign-up shows in it at once. Two changes are at least five minutes apart.
-The activity is exact to the minute.
+Both count down by the hour (`in 4 h`, `in 1 h`, `in <30 min`, `now`).
+Discord allows a channel few renames, so its name changes when the hour does,
+and a sign-up shows in it at once. Two changes are at least five minutes
+apart. The event's name is said in the confirmations.
 
 Clicks are stored in `.signups.json` (`DISCORD_EVENTS_STATE_PATH`) until their
 event ends. Keep it across restarts and out of Git; an invalid file stops
@@ -160,7 +159,7 @@ SRP_POLL_SECONDS=10
 ```
 
 The endpoint returns `{"online":14,"registered":72,"matches":2,"queued":1}`.
-It needs no account token. The bot's activity shows `14 online · 2 matches · 1 queued`.
+It needs no account token. The bot's status shows `14 online · 2 matches`.
 It refreshes from each poll when counts change (every 10 seconds by default),
 independently of the channel rename cooldown. Registered accounts stay in the
 optional channel counter. If the source fails, the activity shows
