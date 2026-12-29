@@ -99,10 +99,10 @@ bot **View Channel**, **Manage Channels**, **Connect**, **Move Members** and
 **Send Messages** on it; members need **View Channel** and **Connect**. Use a
 voice channel of its own: not a counter, not the voice-room entry channel.
 
-Discord allows a channel few renames, so the name follows at most once every
-five minutes and counts down in steps: days, then hours, then ten minutes in
-the last three hours. The activity is exact to the minute and follows a
-sign-up at once.
+Discord allows a channel few renames, so the name counts down by the hour
+(`in 4 h`, `in 1 h`, `in <30 min`, `now`): it changes when the hour does, and
+a sign-up shows in it at once. Two changes are at least five minutes apart.
+The activity is exact to the minute.
 
 Clicks are stored in `.signups.json` (`DISCORD_EVENTS_STATE_PATH`) until their
 event ends. Keep it across restarts and out of Git; an invalid file stops
