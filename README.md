@@ -81,12 +81,14 @@ Both texts are countdowns, because one text has to be right in every time
 zone; from the start on they say `now`. The exact time is Discord's to show, in
 each reader's own zone: in the bot's confirmations and on a Discord event.
 
-People sign up either way, and count once:
+People sign up in any of these ways, and count once:
 
 - **Clicking the event channel.** The bot puts them out of it at once, signs
   them up for the next event and confirms it with a mention in the channel's
   chat. A second click, or a click with nothing planned, only puts them out.
   A person is their Discord account: a new name is not a second sign-up.
+- **`/register`** in any channel. Only its sender sees the answer: signed up,
+  already signed up, or that nothing is planned.
 - **Interested** on a Discord event.
 
 ```dotenv
@@ -103,7 +105,11 @@ Discord allows a channel few renames, so its name changes when the hour does,
 and a sign-up shows in it at once. Two changes are at least five minutes
 apart. The event's name is said in the confirmations.
 
-Clicks are stored in `.signups.json` (`DISCORD_EVENTS_STATE_PATH`) until their
+The bot adds `/register` to the server by itself; it needs permission to
+install application commands there. A command that was added stays in Discord
+until it is removed.
+
+Clicks and `/register` are stored in `.signups.json` (`DISCORD_EVENTS_STATE_PATH`) until their
 event ends. Keep it across restarts and out of Git; an invalid file stops
 startup. `bash run.sh --check-events` prints the activity and the channel name
 without connecting to the gateway (Interested only: it does not read the
