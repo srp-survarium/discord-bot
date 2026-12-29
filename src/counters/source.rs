@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{str::FromStr, time::Duration};
 
-use reqwest::{Client, Url, header};
+use crate::config::Endpoint;
+use reqwest::{Client, header};
 use scraper::{Html, Selector};
 use serde::Deserialize;
 
@@ -97,28 +98,6 @@ fn decode_page(body: &[u8]) -> Result<Stats, &'static str> {
     })
 }
 
-pub struct Endpoint(Url);
-impl FromStr for Endpoint {
-    type Err = &'static str;
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let url = Url::parse(raw).map_err(|_| "SRP_ONLINE_URL must be a valid HTTP(S) URL")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("SRP_ONLINE_URL must be HTTP(S), without credentials or a fragment");
-        }
-        if url.scheme() == "http"
-            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-        {
-            return Err("SRP_ONLINE_URL must use HTTPS outside localhost");
-        }
-        Ok(Self(url))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PollInterval(Duration);
 impl FromStr for PollInterval {
@@ -168,7 +147,7 @@ impl Source {
     }
 
     pub async fn fetch(&self) -> Result<Stats, &'static str> {
-        let mut request = self.client.get(self.url.0.clone()).header(
+        let mut request = self.client.get(self.url.url()).header(
             header::ACCEPT,
             match self.format {
                 Format::Json => "application/json",

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::source::{Endpoint, Format, PollInterval, Source};
-use crate::config::{ConfigResult, Environment};
+use super::source::{Format, PollInterval, Source};
+use crate::config::{ConfigResult, Endpoint, Environment};
 use serenity::all::ChannelId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

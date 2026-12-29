@@ -57,6 +57,72 @@ owned by `discord-bot`. Uncommitted changes to tracked files stop the deploy.
 ssh root@your-server journalctl -u discord-bot -f  # Follow the logs.
 ```
 
+## Event sign-ups
+
+The bot holds an event every day at one time, for an hour, and shows the
+running one, else the next:
+
+- in its activity, before the counts:
+  `Game night in 5 h 20 min · 12 signed up · 14 online · 2 matches`;
+- as the name of a voice channel in the sidebar: `📅 in 5 h · 12 signed up`.
+
+```dotenv
+DISCORD_EVENTS_GUILD_ID='your-server-id'
+DISCORD_EVENTS_DAILY_AT='19:00 Europe/Warsaw'
+DISCORD_EVENTS_DAILY_NAME='Game night'
+```
+
+The time is that zone's clock, summer time included. When the hour is over,
+the next day's event starts with nobody signed up. One of Discord's own
+scheduled events (**Create Event**) is shown the same way, with or without a
+daily one: whichever runs, else whichever starts first. With neither, the
+channel says `📅 no event planned`.
+
+Both texts are countdowns, because one text has to be right in every time
+zone; from the start on they say `now`. The exact time is Discord's to show, in
+each reader's own zone: in the bot's confirmations and on a Discord event.
+
+People sign up either way, and count once:
+
+- **Clicking the event channel.** The bot puts them out of it at once, signs
+  them up for the next event and confirms it with a mention in the channel's
+  chat. A second click, or a click with nothing planned, only puts them out.
+  A person is their Discord account: a new name is not a second sign-up.
+- **Interested** on a Discord event.
+
+```dotenv
+DISCORD_EVENTS_CHANNEL_ID='event-voice-channel-id'
+```
+
+The channel is optional. Give the
+bot **View Channel**, **Manage Channels**, **Connect**, **Move Members** and
+**Send Messages** on it; members need **View Channel** and **Connect**. Use a
+voice channel of its own: not a counter, not the voice-room entry channel.
+
+Discord allows a channel few renames, so the name follows at most once every
+five minutes and counts down in steps: days, then hours, then ten minutes in
+the last three hours. The activity is exact to the minute and follows a
+sign-up at once.
+
+Clicks are stored in `.signups.json` (`DISCORD_EVENTS_STATE_PATH`) until their
+event ends. Keep it across restarts and out of Git; an invalid file stops
+startup. `bash run.sh --check-events` prints the activity and the channel name
+without connecting to the gateway (Interested only: it does not read the
+clicks).
+
+To tell another service too, set both:
+
+```dotenv
+EVENTS_PUBLISH_URL='https://example.com/api/game-night'
+EVENTS_PUBLISH_TOKEN='a-long-random-secret'
+```
+
+After every listing the bot POSTs a form there: `token`, and `state=none`,
+`state=running&signed_up=12` or
+`state=scheduled&start=<Unix seconds>&signed_up=12`. It repeats the same
+state every 30 seconds, so the service can drop an event it is no longer
+told of. The URL must be HTTPS outside localhost; redirects are rejected.
+
 ## Join-to-create voice rooms
 
 Create a **Click to create** voice channel inside a voice category, such as
