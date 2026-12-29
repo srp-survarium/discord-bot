@@ -10,37 +10,6 @@ enum Phase {
     Ready(Arc<ReadyLayout>),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn layout() -> ReadyLayout {
-        ReadyLayout::fixture(serde_json::from_str(r#"{"guild":1,"category":2,"lobby":3}"#).unwrap())
-    }
-    #[test]
-    fn stale_resolution_cannot_restore_a_disconnected_session() {
-        let session = Session::default();
-        let old = session.begin();
-        session.disconnect();
-        session.finish(old, layout());
-        assert!(session.lease().is_none());
-        let current = session.begin();
-        session.finish(current, layout());
-        let lease = session.lease().unwrap();
-        assert!(session.current(&lease));
-        session.disconnect();
-        assert!(!session.current(&lease));
-    }
-    #[test]
-    fn only_latest_resolution_can_publish_readiness() {
-        let session = Session::default();
-        let old = session.begin();
-        let current = session.begin();
-        session.finish(old, layout());
-        assert!(session.lease().is_none());
-        session.finish(current, layout());
-        assert!(session.lease().is_some());
-    }
-}
 #[derive(Default)]
 struct State {
     revision: u64,
@@ -93,5 +62,37 @@ impl Session {
     pub fn current(&self, lease: &Lease) -> bool {
         let s = self.0.lock().expect("session lock poisoned");
         s.revision == lease.revision && matches!(s.phase, Phase::Ready(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn layout() -> ReadyLayout {
+        ReadyLayout::fixture(serde_json::from_str(r#"{"guild":1,"category":2,"lobby":3}"#).unwrap())
+    }
+    #[test]
+    fn stale_resolution_cannot_restore_a_disconnected_session() {
+        let session = Session::default();
+        let old = session.begin();
+        session.disconnect();
+        session.finish(old, layout());
+        assert!(session.lease().is_none());
+        let current = session.begin();
+        session.finish(current, layout());
+        let lease = session.lease().unwrap();
+        assert!(session.current(&lease));
+        session.disconnect();
+        assert!(!session.current(&lease));
+    }
+    #[test]
+    fn only_latest_resolution_can_publish_readiness() {
+        let session = Session::default();
+        let old = session.begin();
+        let current = session.begin();
+        session.finish(old, layout());
+        assert!(session.lease().is_none());
+        session.finish(current, layout());
+        assert!(session.lease().is_some());
     }
 }
