@@ -57,6 +57,37 @@ owned by `discord-bot`. Uncommitted changes to tracked files stop the deploy.
 ssh root@your-server journalctl -u discord-bot -f  # Follow the logs.
 ```
 
+## Event sign-ups in the activity
+
+People sign up with Discord's own events: a moderator creates one
+(**Create Event**), everyone else presses **Interested** on it, and Discord
+reminds them when it starts. The bot reads the server's events every 30
+seconds and leads its activity with the running one, else the next:
+`Game night in 5 h 20 min · 12 signed up · 14 online · 2 matches`. From the
+start on it says `now`. The name is the event's. The time is a countdown
+because an activity is the same text in every time zone.
+
+```dotenv
+DISCORD_EVENTS_GUILD_ID='your-server-id'
+```
+
+The bot needs **View Channel** on an event's voice channel; an event held
+elsewhere needs nothing. `bash run.sh --check-events` prints the line
+without connecting to the gateway.
+
+To tell another service too, set both:
+
+```dotenv
+EVENTS_PUBLISH_URL='https://example.com/api/game-night'
+EVENTS_PUBLISH_TOKEN='a-long-random-secret'
+```
+
+After every listing the bot POSTs a form there: `token`, and `state=none`,
+`state=running&signed_up=12` or
+`state=scheduled&start=<Unix seconds>&signed_up=12`. It repeats the same
+state every 30 seconds, so the service can drop an event it is no longer
+told of. The URL must be HTTPS outside localhost; redirects are rejected.
+
 ## Join-to-create voice rooms
 
 Create a **Click to create** voice channel inside a voice category, such as

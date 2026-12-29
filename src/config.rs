@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use reqwest::Url;
 use std::{env, str::FromStr};
 
 pub type ConfigResult<T> = Result<T, String>;
@@ -58,6 +59,35 @@ impl FromStr for BotToken {
 impl BotToken {
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+/// An HTTP(S) URL the bot may call: HTTPS, or plain HTTP on this machine only,
+/// without credentials or a fragment.
+pub struct Endpoint(Url);
+impl FromStr for Endpoint {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let url = Url::parse(raw).map_err(|_| "expected a valid HTTP(S) URL")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("expected HTTP(S), without credentials or a fragment");
+        }
+        if url.scheme() == "http"
+            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        {
+            return Err("expected HTTPS outside localhost");
+        }
+        Ok(Self(url))
+    }
+}
+impl Endpoint {
+    pub fn url(&self) -> Url {
+        self.0.clone()
     }
 }
 

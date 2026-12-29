@@ -15,7 +15,10 @@ module, parsing its configuration, and forwarding the events it needs.
 | `counters/config` | Optional polling and distinct channel targets |
 | `counters/source` | Endpoint/poll interval types and JSON/HTML adapters |
 | `counters/channels` | Renaming and rate-limit cooldown state |
-| `counters` | Polling, source snapshots, and presence updates |
+| `counters` | Polling and source snapshots |
+| `events` | The guild's next scheduled event and its sign-up count, polled from Discord |
+| `events/publish` | Optional form POST of that event to another service |
+| `presence` | The activity line: its only writer, composing the event and the counts |
 | `moderation/config` | Optional guild and removable moderation-role configuration |
 | `moderation/window` | Distinct-person rolling day, hour and burst limits |
 | `moderation` | Audit pagination, permission checks, role removal and retry lifecycle |

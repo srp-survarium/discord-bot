@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod config;
 mod counters;
+mod events;
 mod moderation;
+mod presence;
 mod rooms;
 
 use config::{BotToken, Environment};
@@ -62,6 +64,7 @@ enum Command {
     Run,
     CheckSource,
     CheckGuard,
+    CheckEvents,
 }
 impl Command {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, &'static str> {
@@ -69,7 +72,8 @@ impl Command {
             [] => Ok(Self::Run),
             [arg] if arg == "--check-source" => Ok(Self::CheckSource),
             [arg] if arg == "--check-guard" => Ok(Self::CheckGuard),
-            _ => Err("Usage: discord-bot [--check-source | --check-guard]"),
+            [arg] if arg == "--check-events" => Ok(Self::CheckEvents),
+            _ => Err("Usage: discord-bot [--check-source | --check-guard | --check-events]"),
         }
     }
 }
@@ -103,6 +107,16 @@ async fn run() -> Result<(), String> {
         );
         return Ok(());
     }
+    let events = events::Config::parse(&env)?;
+    if matches!(command, Command::CheckEvents) {
+        let events = events.ok_or("Set DISCORD_EVENTS_GUILD_ID to check the events")?;
+        let http = serenity::all::Http::new(token.expose());
+        println!(
+            "{}",
+            events::check(&events, &http, presence::unix_now()).await?
+        );
+        return Ok(());
+    }
     let room_config = rooms::Config::parse(&env)?;
     if let (Some(counters), Some(rooms)) = (&counters, &room_config)
         && counters.targets.ids().any(|id| rooms.layout.reserved(id))
@@ -130,12 +144,18 @@ async fn run() -> Result<(), String> {
     if let Some(guard) = guard {
         tasks.push(moderation::start(guard, client.http.clone()));
     }
-    if let Some(counters) = counters {
-        tasks.extend(counters::start(
-            counters,
-            client.http.clone(),
-            receiver.clone(),
-        ));
+    let counters = counters.map(|counters| {
+        let (counts, polling) = counters::start(counters, client.http.clone());
+        tasks.extend(polling);
+        counts
+    });
+    let events = events.map(|events| {
+        let (next, polling) = events::start(events, client.http.clone());
+        tasks.push(polling);
+        next
+    });
+    if counters.is_some() || events.is_some() {
+        tasks.push(presence::start(receiver.clone(), counters, events));
     }
     if let Some(rooms) = rooms {
         tasks.push(tokio::spawn(async move {
