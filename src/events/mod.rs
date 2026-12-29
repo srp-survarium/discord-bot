@@ -77,13 +77,14 @@ fn exact(seconds: i64) -> String {
     spell((seconds + 59) / 60)
 }
 
-/// For a channel's name, which Discord lets change every few minutes only:
-/// ten minutes in the last three hours, then hours, then days.
+/// For a channel's name, of which Discord allows few changes: whole hours
+/// (then days), so that it changes when the hour does and a rename is free
+/// for a sign-up to show at once.
 fn coarse(seconds: i64) -> String {
-    let minutes = (seconds + 599) / 600 * 10;
+    let minutes = (seconds + 59) / 60;
     match minutes {
-        ..180 => spell(minutes),
-        180..2880 => format!("{} h", (minutes + 30) / 60),
+        ..30 => "<30 min".into(),
+        30..2880 => format!("{} h", (minutes + 30) / 60),
         _ => format!("{} d", (minutes + 720) / 1440),
     }
 }
@@ -685,16 +686,19 @@ mod tests {
     }
 
     #[test]
-    fn the_channel_counts_down_in_steps_a_rename_can_keep_up_with() {
+    fn the_channel_counts_down_by_the_hour() {
         let name = |left: i64| channel_name(Some(&upcoming(When::Starts(left), 12)), 0);
         assert_eq!(name(4 * 86400 + 3600), "📅 in 4 d · 12 signed up");
         assert_eq!(name(47 * 3600 + 20 * 60), "📅 in 47 h · 12 signed up");
-        assert_eq!(name(5 * 3600 + 40 * 60), "📅 in 6 h · 12 signed up");
-        assert_eq!(name(3 * 3600), "📅 in 3 h · 12 signed up");
-        assert_eq!(name(3 * 3600 - 1), "📅 in 3 h · 12 signed up");
-        assert_eq!(name(2 * 3600 + 31 * 60), "📅 in 2 h 40 min · 12 signed up");
-        assert_eq!(name(41 * 60), "📅 in 50 min · 12 signed up");
-        assert_eq!(name(1), "📅 in 10 min · 12 signed up");
+        assert_eq!(name(4 * 3600 + 29 * 60), "📅 in 4 h · 12 signed up");
+        assert_eq!(name(3 * 3600 + 30 * 60), "📅 in 4 h · 12 signed up");
+        assert_eq!(name(3 * 3600 + 29 * 60), "📅 in 3 h · 12 signed up");
+        assert_eq!(name(90 * 60), "📅 in 2 h · 12 signed up");
+        assert_eq!(name(89 * 60), "📅 in 1 h · 12 signed up");
+        assert_eq!(name(30 * 60), "📅 in 1 h · 12 signed up");
+        assert_eq!(name(30 * 60 - 1), "📅 in 1 h · 12 signed up");
+        assert_eq!(name(29 * 60), "📅 in <30 min · 12 signed up");
+        assert_eq!(name(1), "📅 in <30 min · 12 signed up");
         assert_eq!(name(0), "📅 now · 12 signed up");
         assert_eq!(
             channel_name(Some(&upcoming(When::Running, 3)), 0),
