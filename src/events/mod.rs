@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The server's next scheduled event: when it starts and who signed up, for
 //! the bot's activity, a voice channel's name and, optionally, another
-//! service. Discord holds the event. People sign up with its "Interested" or
-//! by clicking that voice channel, which lets nobody stay: it is a button.
+//! service. The event is the bot's own daily one, or one of Discord's
+//! scheduled events. People sign up by clicking that voice channel, which lets
+//! nobody stay: it is a button; or with "Interested" on a Discord event.
 mod publish;
 mod signups;
 
@@ -10,15 +11,18 @@ use crate::{
     config::{ConfigResult, Environment},
     label::Label,
 };
+use chrono::{DateTime, Days, NaiveTime, TimeZone};
+use chrono_tz::Tz;
 use publish::Publisher;
 use serenity::all::{
     ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Http, ScheduledEvent,
     ScheduledEventId, ScheduledEventStatus, UserId, UserPagination, VoiceState,
 };
-use signups::{Clicks, Store};
+use signups::{Clicks, EventKey, Store};
 use std::{
     collections::BTreeSet,
     path::PathBuf,
+    str::FromStr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -137,17 +141,24 @@ impl Snapshot {
     }
 }
 
-/// An event Discord lists as scheduled or running.
+/// An event that is scheduled or running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Listed {
-    id: ScheduledEventId,
+    key: EventKey,
     name: String,
     when: When,
 }
 
-/// The running events, then the others by their start.
-fn listed(events: Vec<ScheduledEvent>) -> Vec<Listed> {
-    let mut listed: Vec<_> = events
+/// The running events, then the others by their start (the Unix second given
+/// with each).
+fn in_order(mut events: Vec<(i64, Listed)>) -> Vec<Listed> {
+    events.sort_by_key(|(start, event)| (event.when != When::Running, *start));
+    events.into_iter().map(|(_, event)| event).collect()
+}
+
+/// The events Discord lists as scheduled or running, each with its start.
+fn discord_events(events: Vec<ScheduledEvent>) -> Vec<(i64, Listed)> {
+    events
         .into_iter()
         .filter_map(|event| {
             let start = event.start_time.unix_timestamp();
@@ -157,15 +168,78 @@ fn listed(events: Vec<ScheduledEvent>) -> Vec<Listed> {
                 _ => return None,
             };
             let event = Listed {
-                id: event.id,
+                key: EventKey::Discord(event.id),
                 name: name(&event.name),
                 when,
             };
-            Some((when != When::Running, start, event))
+            Some((start, event))
         })
-        .collect();
-    listed.sort_by_key(|(waiting, start, _)| (*waiting, *start));
-    listed.into_iter().map(|(_, _, event)| event).collect()
+        .collect()
+}
+
+/// How long the daily event runs. Its sign-ups end with it: the next day's
+/// starts with nobody.
+const DAILY_LASTS: i64 = 3600;
+
+/// "19:00 Europe/Warsaw": a time of day where its clock is, summer time included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DailyAt {
+    at: NaiveTime,
+    zone: Tz,
+}
+impl FromStr for DailyAt {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        const EXPECTED: &str = "expected a time and a time zone, as in 19:00 Europe/Warsaw";
+        let (at, zone) = raw.split_once(char::is_whitespace).ok_or(EXPECTED)?;
+        Ok(Self {
+            at: NaiveTime::parse_from_str(at, "%H:%M").map_err(|_| EXPECTED)?,
+            zone: zone.trim().parse().map_err(|_| EXPECTED)?,
+        })
+    }
+}
+
+/// The event the bot holds itself, every day.
+struct Daily {
+    at: DailyAt,
+    name: String,
+}
+impl Daily {
+    /// The day's event that has not ended at `now`, with its start: the
+    /// running one, else the next.
+    fn occurrence(&self, now: i64) -> Option<(i64, Listed)> {
+        let DailyAt { at, zone } = self.at;
+        let today = DateTime::from_timestamp(now, 0)?
+            .with_timezone(&zone)
+            .date_naive();
+        // Yesterday's can still run past midnight. A day whose clock skips
+        // the time (summer time's hour) has none.
+        let start = [
+            today.pred_opt(),
+            Some(today),
+            today.checked_add_days(Days::new(1)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|day| {
+            Some(
+                zone.from_local_datetime(&day.and_time(at))
+                    .earliest()?
+                    .timestamp(),
+            )
+        })
+        .find(|start| start + DAILY_LASTS > now)?;
+        let event = Listed {
+            key: EventKey::Daily(start),
+            name: self.name.clone(),
+            when: if start <= now {
+                When::Running
+            } else {
+                When::Starts(start)
+            },
+        };
+        Some((start, event))
+    }
 }
 
 // The name is a moderator's text: one line, bounded.
@@ -201,7 +275,7 @@ impl Book {
             .interested
             .iter()
             .copied()
-            .chain(self.clicks.of(current.event.id))
+            .chain(self.clicks.of(current.event.key))
             .collect();
         Some(Upcoming {
             name: current.event.name.clone(),
@@ -213,12 +287,12 @@ impl Book {
     /// A person clicked the event channel: the event they are new to, if any.
     fn click(&mut self, user: UserId) -> Option<Listed> {
         let current = self.current.as_ref()?;
-        let new = !current.interested.contains(&user) && self.clicks.add(current.event.id, user);
+        let new = !current.interested.contains(&user) && self.clicks.add(current.event.key, user);
         new.then(|| current.event.clone())
     }
 
     /// Discord's listing; whether clicks of an ended event were forgotten.
-    fn list(&mut self, listed: &BTreeSet<ScheduledEventId>, current: Option<Current>) -> bool {
+    fn list(&mut self, listed: &BTreeSet<EventKey>, current: Option<Current>) -> bool {
         self.current = current;
         self.clicks.keep(listed)
     }
@@ -249,25 +323,33 @@ async fn interested(
 async fn read(
     http: &Http,
     guild: GuildId,
-) -> Result<(BTreeSet<ScheduledEventId>, Option<Current>), &'static str> {
+    daily: Option<&Daily>,
+    now: i64,
+) -> Result<(BTreeSet<EventKey>, Option<Current>), &'static str> {
     let events = http
         .get_scheduled_events(guild, false)
         .await
         .map_err(|_| "Discord did not list the scheduled events")?;
-    let listed = listed(events);
-    let ids = listed.iter().map(|event| event.id).collect();
+    let mut events = discord_events(events);
+    events.extend(daily.and_then(|daily| daily.occurrence(now)));
+    let listed = in_order(events);
+    let keys = listed.iter().map(|event| event.key).collect();
     let current = match listed.into_iter().next() {
         Some(event) => Some(Current {
-            interested: interested(http, guild, event.id).await?,
+            interested: match event.key {
+                EventKey::Discord(id) => interested(http, guild, id).await?,
+                EventKey::Daily(_) => BTreeSet::new(),
+            },
             event,
         }),
         None => None,
     };
-    Ok((ids, current))
+    Ok((keys, current))
 }
 
 pub struct Config {
     guild: GuildId,
+    daily: Option<Daily>,
     signup: Option<(ChannelId, PathBuf)>,
     publisher: Option<Publisher>,
 }
@@ -284,16 +366,22 @@ impl Config {
                     .unwrap_or_else(|| ".signups.json".into());
                 (channel, path.into())
             });
+        let daily = env
+            .optional::<DailyAt>("DISCORD_EVENTS_DAILY_AT")?
+            .map(|at| Daily {
+                at,
+                name: name(&env.value("DISCORD_EVENTS_DAILY_NAME").unwrap_or_default()),
+            });
         match env.optional::<GuildId>("DISCORD_EVENTS_GUILD_ID")? {
             Some(guild) => Ok(Some(Self {
                 guild,
+                daily,
                 signup,
                 publisher,
             })),
-            None if signup.is_some() || publisher.is_some() => Err(
-                "DISCORD_EVENTS_CHANNEL_ID and EVENTS_PUBLISH_URL require DISCORD_EVENTS_GUILD_ID"
-                    .into(),
-            ),
+            None if daily.is_some() || signup.is_some() || publisher.is_some() => {
+                Err("The other event settings require DISCORD_EVENTS_GUILD_ID".into())
+            }
             None => Ok(None),
         }
     }
@@ -307,13 +395,13 @@ impl Config {
 /// What the activity and the event channel would say now, without a gateway
 /// connection or the clicks on disk.
 pub async fn check(config: &Config, http: &Http) -> Result<String, String> {
-    let (_, current) = read(http, config.guild).await?;
+    let now = unix_now();
+    let (_, current) = read(http, config.guild, config.daily.as_ref(), now).await?;
     let next = Book {
         current,
         ..Book::default()
     }
     .upcoming();
-    let now = unix_now();
     let activity = next
         .as_ref()
         .map_or("No scheduled events".into(), |next| next.label(now));
@@ -349,6 +437,7 @@ struct SignUp {
 
 pub struct Events {
     guild: GuildId,
+    daily: Option<Daily>,
     signup: Option<SignUp>,
     publisher: Option<Publisher>,
     book: Mutex<Book>,
@@ -367,6 +456,7 @@ impl Events {
         let (shown, receiver) = watch::channel(Snapshot::Pending);
         let events = Self {
             guild: config.guild,
+            daily: config.daily,
             signup,
             publisher: config.publisher,
             book: Mutex::new(Book {
@@ -397,7 +487,7 @@ impl Events {
 
     /// A failed listing keeps the last one.
     async fn poll(&self, http: &Http) -> Result<Option<Upcoming>, &'static str> {
-        let (listed, current) = read(http, self.guild).await?;
+        let (listed, current) = read(http, self.guild, self.daily.as_ref(), unix_now()).await?;
         let mut book = self.book.lock().await;
         if book.list(&listed, current) {
             self.save(&book);
@@ -532,10 +622,14 @@ mod tests {
         UserId::new(id)
     }
 
+    fn discord(id: u64) -> EventKey {
+        EventKey::Discord(ScheduledEventId::new(id))
+    }
+
     fn current(id: u64, when: When, interested: &[u64]) -> Option<Current> {
         Some(Current {
             event: Listed {
-                id: ScheduledEventId::new(id),
+                key: discord(id),
                 name: "Game night".into(),
                 when,
             },
@@ -551,7 +645,7 @@ mod tests {
         let cancelled = event(4, "Cancelled", "2027-01-01T18:00:00Z", 4);
         let running = event(5, "Running", "2027-01-02T20:00:00Z", 2);
         let names = |events: &[&ScheduledEvent]| {
-            listed(events.iter().map(|&e| e.clone()).collect())
+            in_order(discord_events(events.iter().map(|&e| e.clone()).collect()))
                 .into_iter()
                 .map(|event| (event.name, event.when))
                 .collect::<Vec<_>>()
@@ -622,7 +716,7 @@ mod tests {
         assert_eq!(book.click(user(7)), None);
         assert_eq!(book.upcoming(), None);
 
-        let both = [ScheduledEventId::new(1), ScheduledEventId::new(2)].into();
+        let both = [discord(1), discord(2)].into();
         book.list(&both, current(1, When::Starts(500), &[7, 8]));
         assert_eq!(book.upcoming(), Some(upcoming(When::Starts(500), 2)));
         assert_eq!(book.click(user(7)), None);
@@ -635,7 +729,7 @@ mod tests {
         assert_eq!(book.upcoming(), Some(upcoming(When::Running, 2)));
 
         // The event ends: the next one starts with its own people.
-        let second = [ScheduledEventId::new(2)].into();
+        let second = [discord(2)].into();
         assert!(book.list(&second, current(2, When::Starts(900), &[])));
         assert_eq!(book.upcoming().unwrap().signed_up, 0);
         assert!(book.click(user(9)).is_some());
@@ -646,7 +740,7 @@ mod tests {
     #[test]
     fn a_confirmation_gives_the_time_in_the_readers_own_zone() {
         let event = |when| Listed {
-            id: ScheduledEventId::new(1),
+            key: discord(1),
             name: "Game night".into(),
             when,
         };
@@ -660,8 +754,120 @@ mod tests {
         );
     }
 
+    /// 19:00 in Poland: 18:00 UTC in winter, 17:00 UTC in summer.
+    #[test]
+    fn the_daily_event_runs_an_hour_at_its_zones_time_then_it_is_the_next_days() {
+        let daily = Daily {
+            at: "19:00 Europe/Warsaw".parse().unwrap(),
+            name: "Game night".into(),
+        };
+        let utc = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().timestamp();
+        let at = |now: &str| {
+            let (_, event) = daily.occurrence(utc(now)).unwrap();
+            (event.key, event.when)
+        };
+        let jan2 = utc("2027-01-02T18:00:00Z");
+        let jan3 = utc("2027-01-03T18:00:00Z");
+        assert_eq!(
+            at("2027-01-02T10:00:00Z"),
+            (EventKey::Daily(jan2), When::Starts(jan2))
+        );
+        assert_eq!(
+            at("2027-01-02T18:00:00Z"),
+            (EventKey::Daily(jan2), When::Running)
+        );
+        assert_eq!(
+            at("2027-01-02T18:59:59Z"),
+            (EventKey::Daily(jan2), When::Running)
+        );
+        assert_eq!(
+            at("2027-01-02T19:00:00Z"),
+            (EventKey::Daily(jan3), When::Starts(jan3))
+        );
+        // Past midnight in Poland it is still the same day's until it starts.
+        assert_eq!(
+            at("2027-01-02T23:30:00Z"),
+            (EventKey::Daily(jan3), When::Starts(jan3))
+        );
+        let july = utc("2027-07-10T17:00:00Z");
+        assert_eq!(
+            at("2027-07-10T12:00:00Z"),
+            (EventKey::Daily(july), When::Starts(july))
+        );
+        for wrong in [
+            "19:00",
+            "Europe/Warsaw",
+            "25:00 Europe/Warsaw",
+            "19:00 Poland/Nowhere",
+            "7pm UTC",
+        ] {
+            assert!(wrong.parse::<DailyAt>().is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_days_sign_ups_end_with_its_event() {
+        let daily = Daily {
+            at: "19:00 Europe/Warsaw".parse().unwrap(),
+            name: "Game night".into(),
+        };
+        let start = 1798912800; // 2027-01-02 18:00 UTC
+        let list = |book: &mut Book, now: i64| {
+            let (_, event) = daily.occurrence(now).unwrap();
+            book.list(
+                &[event.key].into(),
+                Some(Current {
+                    event,
+                    interested: BTreeSet::new(),
+                }),
+            )
+        };
+        let mut book = Book::default();
+        list(&mut book, start - 7200);
+        assert!(book.click(user(7)).is_some());
+        // The same person again, whatever they are called now.
+        assert_eq!(book.click(user(7)), None);
+        assert!(!list(&mut book, start + 1800));
+        assert!(book.click(user(8)).is_some());
+        assert_eq!(book.upcoming(), Some(upcoming(When::Running, 2)));
+        assert!(list(&mut book, start + 3600));
+        assert_eq!(
+            book.upcoming(),
+            Some(upcoming(When::Starts(start + 86400), 0))
+        );
+        assert!(book.click(user(7)).is_some());
+    }
+
+    /// A Discord event at another time stands beside the daily one: the
+    /// running one first, else the earlier.
+    #[test]
+    fn the_daily_event_and_discords_are_one_list() {
+        let daily = Daily {
+            at: "19:00 Europe/Warsaw".parse().unwrap(),
+            name: "Daily".into(),
+        };
+        let special = event(9, "Special", "2027-01-02T16:00:00Z", 1);
+        let first = |now: i64| {
+            let mut events = discord_events(vec![special.clone()]);
+            events.extend(daily.occurrence(now));
+            in_order(events).remove(0).name
+        };
+        let start = 1798912800;
+        assert_eq!(first(start - 5 * 3600), "Special");
+        assert_eq!(first(start + 60), "Daily");
+    }
+
     #[test]
     fn the_channel_and_publishing_need_the_event_server() {
+        let daily = |guild: Option<&str>| {
+            Config::parse(&Environment::new(|key| match key {
+                "DISCORD_EVENTS_GUILD_ID" => guild.map(str::to_owned),
+                "DISCORD_EVENTS_DAILY_AT" => Some("19:00 Europe/Warsaw".to_owned()),
+                _ => None,
+            }))
+        };
+        assert!(daily(Some("5")).unwrap().unwrap().daily.is_some());
+        assert!(daily(None).is_err());
         let parse = |guild: Option<&str>, channel: Option<&str>, url: Option<&str>| {
             Config::parse(&Environment::new(|key| match key {
                 "DISCORD_EVENTS_GUILD_ID" => guild.map(str::to_owned),

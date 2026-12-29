@@ -11,8 +11,18 @@ use std::{
 
 const VERSION: u8 = 1;
 
+/// Which event people sign up for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventKey {
+    /// One of Discord's scheduled events.
+    Discord(ScheduledEventId),
+    /// The daily event's day: the Unix second it starts.
+    Daily(i64),
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Clicks(BTreeMap<ScheduledEventId, BTreeSet<UserId>>);
+pub struct Clicks(BTreeMap<EventKey, BTreeSet<UserId>>);
 
 #[derive(Deserialize, Serialize)]
 struct Document {
@@ -21,7 +31,7 @@ struct Document {
 }
 #[derive(Deserialize, Serialize)]
 struct Signed {
-    event: ScheduledEventId,
+    event: EventKey,
     users: Vec<UserId>,
 }
 
@@ -57,16 +67,16 @@ impl Clicks {
     }
 
     /// Whether the person had not clicked for the event before.
-    pub fn add(&mut self, event: ScheduledEventId, user: UserId) -> bool {
+    pub fn add(&mut self, event: EventKey, user: UserId) -> bool {
         self.0.entry(event).or_default().insert(user)
     }
 
-    pub fn of(&self, event: ScheduledEventId) -> impl Iterator<Item = UserId> + '_ {
+    pub fn of(&self, event: EventKey) -> impl Iterator<Item = UserId> + '_ {
         self.0.get(&event).into_iter().flatten().copied()
     }
 
     /// Forgets the events Discord no longer lists; whether there was one.
-    pub fn keep(&mut self, listed: &BTreeSet<ScheduledEventId>) -> bool {
+    pub fn keep(&mut self, listed: &BTreeSet<EventKey>) -> bool {
         let before = self.0.len();
         self.0.retain(|event, _| listed.contains(event));
         self.0.len() != before
@@ -99,8 +109,8 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn event(id: u64) -> ScheduledEventId {
-        ScheduledEventId::new(id)
+    fn event(id: u64) -> EventKey {
+        EventKey::Discord(ScheduledEventId::new(id))
     }
     fn user(id: u64) -> UserId {
         UserId::new(id)
@@ -129,14 +139,16 @@ mod tests {
         assert_eq!(clicks, Clicks::default());
         clicks.add(event(5), user(9));
         clicks.add(event(5), user(3));
+        clicks.add(EventKey::Daily(1798912800), user(3));
         store.save(&clicks).unwrap();
         assert_eq!(Store::open(path.clone()).unwrap().1, clicks);
         for broken in [
             "{",
             r#"{"version":2,"events":[]}"#,
-            r#"{"version":1,"events":[{"event":"5","users":["9","9"]}]}"#,
-            r#"{"version":1,"events":[{"event":"5","users":[]},{"event":"5","users":[]}]}"#,
-            r#"{"version":1,"events":[{"event":"0","users":[]}]}"#,
+            r#"{"version":1,"events":[{"event":{"daily":5},"users":["9","9"]}]}"#,
+            r#"{"version":1,"events":[{"event":{"daily":5},"users":[]},{"event":{"daily":5},"users":[]}]}"#,
+            r#"{"version":1,"events":[{"event":{"discord":"0"},"users":[]}]}"#,
+            r#"{"version":1,"events":[{"event":"5","users":[]}]}"#,
         ] {
             fs::write(&path, broken).unwrap();
             assert!(Store::open(path.clone()).is_err(), "{broken}");
