@@ -1,6 +1,8 @@
 .env
 .rooms.json
 .rooms.json.tmp
+.signups.json
+.signups.json.tmp
 /target/
 .env.*
 !.env.example

@@ -1,17 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The server's next scheduled event: when it starts and how many people
-//! pressed "Interested", for the bot's activity and, optionally, another
-//! service. Discord holds the event and the sign-ups; this only reads them.
+//! The server's next scheduled event: when it starts and who signed up, for
+//! the bot's activity, a voice channel's name and, optionally, another
+//! service. Discord holds the event. People sign up with its "Interested" or
+//! by clicking that voice channel, which lets nobody stay: it is a button.
 mod publish;
+mod signups;
 
-use crate::config::{ConfigResult, Environment};
+use crate::{
+    config::{ConfigResult, Environment},
+    label::Label,
+};
 use publish::Publisher;
-use serenity::all::{GuildId, Http, ScheduledEvent, ScheduledEventStatus};
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::watch, task::JoinHandle};
+use serenity::all::{
+    ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Http, ScheduledEvent,
+    ScheduledEventId, ScheduledEventStatus, UserId, UserPagination, VoiceState,
+};
+use signups::{Clicks, Store};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
 
 const POLL: Duration = Duration::from_secs(30);
 const NAME_CHARS: usize = 48;
+/// The most of an event's people Discord gives in one answer.
+const PAGE: u64 = 100;
+const PAGES: usize = 20;
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum When {
@@ -21,6 +47,44 @@ pub enum When {
     Starts(i64),
 }
 
+impl When {
+    /// A countdown, since these texts are the same in every time zone.
+    /// `spell` writes the seconds left.
+    fn text(self, now: i64, spell: fn(i64) -> String) -> String {
+        match self {
+            Self::Starts(start) if start > now => format!("in {}", spell(start - now)),
+            _ => "now".into(),
+        }
+    }
+}
+
+fn spell(minutes: i64) -> String {
+    match (minutes / 1440, minutes % 1440 / 60, minutes % 60) {
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, 0, _) => format!("{d} d"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
+
+/// To the minute, rounded up.
+fn exact(seconds: i64) -> String {
+    spell((seconds + 59) / 60)
+}
+
+/// For a channel's name, which Discord lets change every few minutes only:
+/// ten minutes in the last three hours, then hours, then days.
+fn coarse(seconds: i64) -> String {
+    let minutes = (seconds + 599) / 600 * 10;
+    match minutes {
+        ..180 => spell(minutes),
+        180..2880 => format!("{} h", (minutes + 30) / 60),
+        _ => format!("{} d", (minutes + 720) / 1440),
+    }
+}
+
+/// What is shown of the next event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Upcoming {
     name: String,
@@ -29,30 +93,6 @@ pub struct Upcoming {
 }
 
 impl Upcoming {
-    /// The running event, else the one that starts first.
-    fn next(events: Vec<ScheduledEvent>) -> Result<Option<Self>, &'static str> {
-        let mut listed = Vec::new();
-        for event in events {
-            let start = event.start_time.unix_timestamp();
-            let when = match event.status {
-                ScheduledEventStatus::Active => When::Running,
-                ScheduledEventStatus::Scheduled => When::Starts(start),
-                _ => continue,
-            };
-            let signed_up = event
-                .user_count
-                .ok_or("Discord listed an event without its sign-up count")?;
-            let upcoming = Self {
-                name: name(&event.name),
-                when,
-                signed_up,
-            };
-            listed.push((when != When::Running, start, upcoming));
-        }
-        listed.sort_by_key(|(waiting, start, _)| (*waiting, *start));
-        Ok(listed.into_iter().next().map(|(_, _, upcoming)| upcoming))
-    }
-
     #[cfg(test)]
     pub fn starting(name: &str, start: i64, signed_up: u64) -> Self {
         Self {
@@ -62,15 +102,70 @@ impl Upcoming {
         }
     }
 
-    /// "Game night in 5 h 20 min · 12 signed up". A countdown, since an
-    /// activity is the same text for every time zone.
+    /// The activity's part: "Game night in 5 h 20 min · 12 signed up".
     pub fn label(&self, now: i64) -> String {
-        let when = match self.when {
-            When::Starts(start) if start > now => format!("in {}", countdown(start - now)),
-            _ => "now".into(),
-        };
+        let when = self.when.text(now, exact);
         format!("{} {when} · {} signed up", self.name, self.signed_up)
     }
+}
+
+/// The event channel's name: "📅 in 5 h · 12 signed up".
+fn channel_name(next: Option<&Upcoming>, now: i64) -> String {
+    match next {
+        Some(next) => format!(
+            "📅 {} · {} signed up",
+            next.when.text(now, coarse),
+            next.signed_up
+        ),
+        None => "📅 no event planned".into(),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Snapshot {
+    /// Discord has not been asked yet.
+    #[default]
+    Pending,
+    Listed(Option<Upcoming>),
+}
+impl Snapshot {
+    pub fn upcoming(&self) -> Option<&Upcoming> {
+        match self {
+            Self::Listed(next) => next.as_ref(),
+            Self::Pending => None,
+        }
+    }
+}
+
+/// An event Discord lists as scheduled or running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    id: ScheduledEventId,
+    name: String,
+    when: When,
+}
+
+/// The running events, then the others by their start.
+fn listed(events: Vec<ScheduledEvent>) -> Vec<Listed> {
+    let mut listed: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| {
+            let start = event.start_time.unix_timestamp();
+            let when = match event.status {
+                ScheduledEventStatus::Active => When::Running,
+                ScheduledEventStatus::Scheduled => When::Starts(start),
+                _ => return None,
+            };
+            let event = Listed {
+                id: event.id,
+                name: name(&event.name),
+                when,
+            };
+            Some((when != When::Running, start, event))
+        })
+        .collect();
+    listed.sort_by_key(|(waiting, start, _)| (*waiting, *start));
+    listed.into_iter().map(|(_, _, event)| event).collect()
 }
 
 // The name is a moderator's text: one line, bounded.
@@ -87,19 +182,93 @@ fn name(raw: &str) -> String {
     }
 }
 
-fn countdown(seconds: i64) -> String {
-    let minutes = (seconds + 59) / 60;
-    match (minutes / 1440, minutes % 1440 / 60, minutes % 60) {
-        (0, 0, m) => format!("{m} min"),
-        (0, h, 0) => format!("{h} h"),
-        (0, h, m) => format!("{h} h {m} min"),
-        (d, 0, _) => format!("{d} d"),
-        (d, h, _) => format!("{d} d {h} h"),
+/// The next event and the people who pressed "Interested" on it.
+struct Current {
+    event: Listed,
+    interested: BTreeSet<UserId>,
+}
+
+#[derive(Default)]
+struct Book {
+    clicks: Clicks,
+    current: Option<Current>,
+}
+impl Book {
+    /// Each person once, whichever way they signed up.
+    fn upcoming(&self) -> Option<Upcoming> {
+        let current = self.current.as_ref()?;
+        let people: BTreeSet<UserId> = current
+            .interested
+            .iter()
+            .copied()
+            .chain(self.clicks.of(current.event.id))
+            .collect();
+        Some(Upcoming {
+            name: current.event.name.clone(),
+            when: current.event.when,
+            signed_up: people.len() as u64,
+        })
     }
+
+    /// A person clicked the event channel: the event they are new to, if any.
+    fn click(&mut self, user: UserId) -> Option<Listed> {
+        let current = self.current.as_ref()?;
+        let new = !current.interested.contains(&user) && self.clicks.add(current.event.id, user);
+        new.then(|| current.event.clone())
+    }
+
+    /// Discord's listing; whether clicks of an ended event were forgotten.
+    fn list(&mut self, listed: &BTreeSet<ScheduledEventId>, current: Option<Current>) -> bool {
+        self.current = current;
+        self.clicks.keep(listed)
+    }
+}
+
+async fn interested(
+    http: &Http,
+    guild: GuildId,
+    event: ScheduledEventId,
+) -> Result<BTreeSet<UserId>, &'static str> {
+    let mut people = BTreeSet::new();
+    let mut after = None;
+    for _ in 0..PAGES {
+        // Ascending by person.
+        let page = http
+            .get_scheduled_event_users(guild, event, Some(PAGE), after, None)
+            .await
+            .map_err(|_| "Discord did not list the event's people")?;
+        people.extend(page.iter().map(|person| person.user.id));
+        let (Some(last), true) = (page.last(), page.len() as u64 == PAGE) else {
+            return Ok(people);
+        };
+        after = Some(UserPagination::After(last.user.id));
+    }
+    Err("The event has more people than this bot reads")
+}
+
+async fn read(
+    http: &Http,
+    guild: GuildId,
+) -> Result<(BTreeSet<ScheduledEventId>, Option<Current>), &'static str> {
+    let events = http
+        .get_scheduled_events(guild, false)
+        .await
+        .map_err(|_| "Discord did not list the scheduled events")?;
+    let listed = listed(events);
+    let ids = listed.iter().map(|event| event.id).collect();
+    let current = match listed.into_iter().next() {
+        Some(event) => Some(Current {
+            interested: interested(http, guild, event.id).await?,
+            event,
+        }),
+        None => None,
+    };
+    Ok((ids, current))
 }
 
 pub struct Config {
     guild: GuildId,
+    signup: Option<(ChannelId, PathBuf)>,
     publisher: Option<Publisher>,
 }
 impl Config {
@@ -107,30 +276,48 @@ impl Config {
         env: &Environment<F>,
     ) -> ConfigResult<Option<Self>> {
         let publisher = Publisher::parse(env)?;
+        let signup = env
+            .optional::<ChannelId>("DISCORD_EVENTS_CHANNEL_ID")?
+            .map(|channel| {
+                let path = env
+                    .value("DISCORD_EVENTS_STATE_PATH")
+                    .unwrap_or_else(|| ".signups.json".into());
+                (channel, path.into())
+            });
         match env.optional::<GuildId>("DISCORD_EVENTS_GUILD_ID")? {
-            Some(guild) => Ok(Some(Self { guild, publisher })),
-            None if publisher.is_some() => {
-                Err("EVENTS_PUBLISH_URL requires DISCORD_EVENTS_GUILD_ID".into())
-            }
+            Some(guild) => Ok(Some(Self {
+                guild,
+                signup,
+                publisher,
+            })),
+            None if signup.is_some() || publisher.is_some() => Err(
+                "DISCORD_EVENTS_CHANNEL_ID and EVENTS_PUBLISH_URL require DISCORD_EVENTS_GUILD_ID"
+                    .into(),
+            ),
             None => Ok(None),
         }
     }
+
+    /// The voice channel that shows the event and signs up whoever clicks it.
+    pub fn channel(&self) -> Option<ChannelId> {
+        self.signup.as_ref().map(|(channel, _)| *channel)
+    }
 }
 
-async fn fetch(http: &Http, guild: GuildId) -> Result<Option<Upcoming>, &'static str> {
-    let events = http
-        .get_scheduled_events(guild, true)
-        .await
-        .map_err(|_| "Discord did not list the scheduled events")?;
-    Upcoming::next(events)
-}
-
-/// What the activity would say now, without a gateway connection.
-pub async fn check(config: &Config, http: &Http, now: i64) -> Result<String, String> {
-    Ok(match fetch(http, config.guild).await? {
-        Some(upcoming) => upcoming.label(now),
-        None => "No scheduled events".into(),
-    })
+/// What the activity and the event channel would say now, without a gateway
+/// connection or the clicks on disk.
+pub async fn check(config: &Config, http: &Http) -> Result<String, String> {
+    let (_, current) = read(http, config.guild).await?;
+    let next = Book {
+        current,
+        ..Book::default()
+    }
+    .upcoming();
+    let now = unix_now();
+    let activity = next
+        .as_ref()
+        .map_or("No scheduled events".into(), |next| next.label(now));
+    Ok(format!("{activity}\n{}", channel_name(next.as_ref(), now)))
 }
 
 /// Says a failure once, and its end once.
@@ -155,49 +342,173 @@ impl Health {
     }
 }
 
-/// The next event as last read; `None` before the first listing and when
-/// nothing is scheduled. A failed listing keeps the last one.
-pub fn start(
-    config: Config,
-    http: Arc<Http>,
-) -> (watch::Receiver<Option<Upcoming>>, JoinHandle<()>) {
-    let (sender, receiver) = watch::channel(None);
-    let task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(POLL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut listing = Health::new("Event listing");
-        let mut publishing = Health::new("Event publishing");
-        loop {
-            ticker.tick().await;
-            let next = match fetch(&http, config.guild).await {
-                Ok(next) => next,
-                Err(reason) => {
-                    listing.report(Err(reason));
-                    continue;
-                }
-            };
-            listing.report(Ok(()));
-            // Every poll, changed or not: the receiver forgets an event it
-            // is no longer told of, so a stopped bot leaves nothing behind.
-            if let Some(publisher) = &config.publisher {
-                publishing.report(publisher.publish(next.as_ref()).await);
+struct SignUp {
+    channel: ChannelId,
+    store: Store,
+}
+
+pub struct Events {
+    guild: GuildId,
+    signup: Option<SignUp>,
+    publisher: Option<Publisher>,
+    book: Mutex<Book>,
+    shown: watch::Sender<Snapshot>,
+}
+
+impl Events {
+    pub fn open(config: Config) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), &'static str> {
+        let (signup, clicks) = match config.signup {
+            Some((channel, path)) => {
+                let (store, clicks) = Store::open(path)?;
+                (Some(SignUp { channel, store }), clicks)
             }
-            sender.send_if_modified(|current| {
-                let changed = *current != next;
-                *current = next;
-                changed
-            });
+            None => (None, Clicks::default()),
+        };
+        let (shown, receiver) = watch::channel(Snapshot::Pending);
+        let events = Self {
+            guild: config.guild,
+            signup,
+            publisher: config.publisher,
+            book: Mutex::new(Book {
+                clicks,
+                current: None,
+            }),
+            shown,
+        };
+        Ok((Arc::new(events), receiver))
+    }
+
+    fn show(&self, next: Option<Upcoming>) {
+        let snapshot = Snapshot::Listed(next);
+        self.shown.send_if_modified(|shown| {
+            let changed = *shown != snapshot;
+            *shown = snapshot;
+            changed
+        });
+    }
+
+    fn save(&self, book: &Book) {
+        if let Some(signup) = &self.signup
+            && let Err(reason) = signup.store.save(&book.clicks)
+        {
+            eprintln!("{reason}");
         }
-    });
-    (receiver, task)
+    }
+
+    /// A failed listing keeps the last one.
+    async fn poll(&self, http: &Http) -> Result<Option<Upcoming>, &'static str> {
+        let (listed, current) = read(http, self.guild).await?;
+        let mut book = self.book.lock().await;
+        if book.list(&listed, current) {
+            self.save(&book);
+        }
+        let next = book.upcoming();
+        self.show(next.clone());
+        Ok(next)
+    }
+
+    /// Someone in the event channel: put out at once and, with an event
+    /// they had not signed up for, signed up and told so in the channel's chat.
+    pub async fn voice_changed(&self, http: &Http, new: &VoiceState) {
+        let Some(signup) = &self.signup else {
+            return;
+        };
+        if new.guild_id != Some(self.guild)
+            || new.channel_id != Some(signup.channel)
+            || new.member.as_ref().is_some_and(|member| member.user.bot)
+        {
+            return;
+        }
+        if self
+            .guild
+            .disconnect_member(http, new.user_id)
+            .await
+            .is_err()
+        {
+            eprintln!("Cannot put a person out of the event channel; check Move Members");
+        }
+        let event = {
+            let mut book = self.book.lock().await;
+            let Some(event) = book.click(new.user_id) else {
+                return;
+            };
+            self.save(&book);
+            self.show(book.upcoming());
+            event
+        };
+        let message = CreateMessage::new()
+            .content(confirmation(new.user_id, &event))
+            .allowed_mentions(CreateAllowedMentions::new().users([new.user_id]));
+        if signup.channel.send_message(http, message).await.is_err() {
+            eprintln!("Cannot confirm a sign-up in the event channel; check Send Messages");
+        }
+    }
+
+    pub fn start(self: &Arc<Self>, http: Arc<Http>) -> Vec<JoinHandle<()>> {
+        let mut tasks = Vec::new();
+        if let Some(signup) = &self.signup {
+            tasks.push(tokio::spawn(relabel(
+                http.clone(),
+                Label::new(signup.channel),
+                self.shown.subscribe(),
+            )));
+        }
+        let events = self.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(POLL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut listing = Health::new("Event listing");
+            let mut publishing = Health::new("Event publishing");
+            loop {
+                ticker.tick().await;
+                let polled = events.poll(&http).await;
+                listing.report(polled.as_ref().map(|_| ()).map_err(|reason| *reason));
+                // Every poll, changed or not: the receiver forgets an event
+                // it is no longer told of, so a stopped bot leaves nothing.
+                if let (Ok(next), Some(publisher)) = (polled, &events.publisher) {
+                    publishing.report(publisher.publish(next.as_ref()).await);
+                }
+            }
+        }));
+        tasks
+    }
+}
+
+/// Discord writes these timestamps in each reader's own time zone.
+fn confirmation(user: UserId, event: &Listed) -> String {
+    match event.when {
+        When::Starts(start) => format!(
+            "✅ <@{user}> signed up for {}: <t:{start}:F> (<t:{start}:R>)",
+            event.name
+        ),
+        When::Running => format!("✅ <@{user}> signed up for {}, on now", event.name),
+    }
+}
+
+/// The countdown in the name changes with the clock alone.
+async fn relabel(http: Arc<Http>, mut label: Label, mut shown: watch::Receiver<Snapshot>) {
+    let mut ticker = tokio::time::interval(POLL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            result = shown.changed() => if result.is_err() { break; },
+            _ = ticker.tick() => {},
+        }
+        let snapshot = shown.borrow().clone();
+        if let Snapshot::Listed(next) = snapshot {
+            label
+                .show(&http, channel_name(next.as_ref(), unix_now()))
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn event(id: u64, name: &str, start: &str, status: u8, users: Option<u64>) -> ScheduledEvent {
-        let mut json = serde_json::json!({
+    fn event(id: u64, name: &str, start: &str, status: u8) -> ScheduledEvent {
+        serde_json::from_value(serde_json::json!({
             "id": id.to_string(),
             "guild_id": "1",
             "name": name,
@@ -205,11 +516,8 @@ mod tests {
             "privacy_level": 2,
             "status": status,
             "entity_type": 3,
-        });
-        if let Some(users) = users {
-            json["user_count"] = users.into();
-        }
-        serde_json::from_value(json).unwrap()
+        }))
+        .unwrap()
     }
 
     fn upcoming(when: When, signed_up: u64) -> Upcoming {
@@ -220,33 +528,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_running_event_comes_first_then_the_earliest_and_ended_ones_never() {
-        let later = event(1, "Later", "2027-01-03T18:00:00Z", 1, Some(4));
-        let sooner = event(2, "Sooner", "2027-01-02T18:00:00Z", 1, Some(7));
-        let ended = event(3, "Ended", "2027-01-01T18:00:00Z", 3, Some(9));
-        let cancelled = event(4, "Cancelled", "2027-01-01T18:00:00Z", 4, Some(9));
-        let running = event(5, "Running", "2027-01-02T20:00:00Z", 2, Some(2));
-        let next = |events: &[&ScheduledEvent]| {
-            Upcoming::next(events.iter().map(|&e| e.clone()).collect())
-                .unwrap()
-                .map(|u| (u.name, u.when, u.signed_up))
-        };
-        assert_eq!(next(&[&ended, &cancelled]), None);
-        assert_eq!(
-            next(&[&later, &ended, &sooner]),
-            Some(("Sooner".into(), When::Starts(1798912800), 7))
-        );
-        assert_eq!(
-            next(&[&later, &running, &sooner]),
-            Some(("Running".into(), When::Running, 2))
-        );
-        let uncounted = event(6, "Uncounted", "2027-01-02T18:00:00Z", 1, None);
-        assert!(Upcoming::next(vec![uncounted]).is_err());
+    fn user(id: u64) -> UserId {
+        UserId::new(id)
+    }
+
+    fn current(id: u64, when: When, interested: &[u64]) -> Option<Current> {
+        Some(Current {
+            event: Listed {
+                id: ScheduledEventId::new(id),
+                name: "Game night".into(),
+                when,
+            },
+            interested: interested.iter().map(|&id| user(id)).collect(),
+        })
     }
 
     #[test]
-    fn the_label_counts_down_and_says_now_from_the_start_on() {
+    fn the_running_event_comes_first_then_the_earliest_and_ended_ones_never() {
+        let later = event(1, "Later", "2027-01-03T18:00:00Z", 1);
+        let sooner = event(2, "Sooner", "2027-01-02T18:00:00Z", 1);
+        let ended = event(3, "Ended", "2027-01-01T18:00:00Z", 3);
+        let cancelled = event(4, "Cancelled", "2027-01-01T18:00:00Z", 4);
+        let running = event(5, "Running", "2027-01-02T20:00:00Z", 2);
+        let names = |events: &[&ScheduledEvent]| {
+            listed(events.iter().map(|&e| e.clone()).collect())
+                .into_iter()
+                .map(|event| (event.name, event.when))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&[&ended, &cancelled]), []);
+        assert_eq!(
+            names(&[&later, &ended, &sooner, &running]),
+            [
+                ("Running".to_owned(), When::Running),
+                ("Sooner".to_owned(), When::Starts(1798912800)),
+                ("Later".to_owned(), When::Starts(1798999200)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_activity_counts_down_to_the_minute_and_says_now_from_the_start_on() {
         let label = |left: i64| upcoming(When::Starts(1000 + left), 12).label(1000);
         assert_eq!(
             label(3 * 86400 + 4 * 3600 + 60),
@@ -269,6 +591,25 @@ mod tests {
     }
 
     #[test]
+    fn the_channel_counts_down_in_steps_a_rename_can_keep_up_with() {
+        let name = |left: i64| channel_name(Some(&upcoming(When::Starts(left), 12)), 0);
+        assert_eq!(name(4 * 86400 + 3600), "📅 in 4 d · 12 signed up");
+        assert_eq!(name(47 * 3600 + 20 * 60), "📅 in 47 h · 12 signed up");
+        assert_eq!(name(5 * 3600 + 40 * 60), "📅 in 6 h · 12 signed up");
+        assert_eq!(name(3 * 3600), "📅 in 3 h · 12 signed up");
+        assert_eq!(name(3 * 3600 - 1), "📅 in 3 h · 12 signed up");
+        assert_eq!(name(2 * 3600 + 31 * 60), "📅 in 2 h 40 min · 12 signed up");
+        assert_eq!(name(41 * 60), "📅 in 50 min · 12 signed up");
+        assert_eq!(name(1), "📅 in 10 min · 12 signed up");
+        assert_eq!(name(0), "📅 now · 12 signed up");
+        assert_eq!(
+            channel_name(Some(&upcoming(When::Running, 3)), 0),
+            "📅 now · 3 signed up"
+        );
+        assert_eq!(channel_name(None, 0), "📅 no event planned");
+    }
+
+    #[test]
     fn an_event_name_is_one_bounded_line() {
         assert_eq!(name("  Сбор\n2 января\t20:00 "), "Сбор 2 января 20:00");
         assert_eq!(name("\u{7}\n"), "Event");
@@ -276,19 +617,69 @@ mod tests {
     }
 
     #[test]
-    fn publishing_needs_the_event_server() {
-        let parse = |guild: Option<&str>, url: Option<&str>| {
+    fn a_person_counts_once_whether_they_clicked_pressed_interested_or_both() {
+        let mut book = Book::default();
+        assert_eq!(book.click(user(7)), None);
+        assert_eq!(book.upcoming(), None);
+
+        let both = [ScheduledEventId::new(1), ScheduledEventId::new(2)].into();
+        book.list(&both, current(1, When::Starts(500), &[7, 8]));
+        assert_eq!(book.upcoming(), Some(upcoming(When::Starts(500), 2)));
+        assert_eq!(book.click(user(7)), None);
+        assert_eq!(book.click(user(9)).unwrap().when, When::Starts(500));
+        assert_eq!(book.click(user(9)), None);
+        assert_eq!(book.upcoming().unwrap().signed_up, 3);
+
+        // The clicker presses Interested too, another leaves.
+        assert!(!book.list(&both, current(1, When::Running, &[7, 9])));
+        assert_eq!(book.upcoming(), Some(upcoming(When::Running, 2)));
+
+        // The event ends: the next one starts with its own people.
+        let second = [ScheduledEventId::new(2)].into();
+        assert!(book.list(&second, current(2, When::Starts(900), &[])));
+        assert_eq!(book.upcoming().unwrap().signed_up, 0);
+        assert!(book.click(user(9)).is_some());
+        assert!(book.list(&BTreeSet::new(), None));
+        assert_eq!(book.upcoming(), None);
+    }
+
+    #[test]
+    fn a_confirmation_gives_the_time_in_the_readers_own_zone() {
+        let event = |when| Listed {
+            id: ScheduledEventId::new(1),
+            name: "Game night".into(),
+            when,
+        };
+        assert_eq!(
+            confirmation(user(7), &event(When::Starts(1798912800))),
+            "✅ <@7> signed up for Game night: <t:1798912800:F> (<t:1798912800:R>)"
+        );
+        assert_eq!(
+            confirmation(user(7), &event(When::Running)),
+            "✅ <@7> signed up for Game night, on now"
+        );
+    }
+
+    #[test]
+    fn the_channel_and_publishing_need_the_event_server() {
+        let parse = |guild: Option<&str>, channel: Option<&str>, url: Option<&str>| {
             Config::parse(&Environment::new(|key| match key {
                 "DISCORD_EVENTS_GUILD_ID" => guild.map(str::to_owned),
+                "DISCORD_EVENTS_CHANNEL_ID" => channel.map(str::to_owned),
                 "EVENTS_PUBLISH_URL" => url.map(str::to_owned),
                 "EVENTS_PUBLISH_TOKEN" => url.map(|_| "secret".to_owned()),
                 _ => None,
             }))
         };
-        assert!(parse(None, None).unwrap().is_none());
-        assert!(parse(Some("5"), None).unwrap().unwrap().publisher.is_none());
         let url = Some("https://example.com/api/game-night");
-        assert!(parse(Some("5"), url).unwrap().unwrap().publisher.is_some());
-        assert!(parse(None, url).is_err());
+        assert!(parse(None, None, None).unwrap().is_none());
+        let plain = parse(Some("5"), None, None).unwrap().unwrap();
+        assert!(plain.channel().is_none() && plain.publisher.is_none());
+        let full = parse(Some("5"), Some("6"), url).unwrap().unwrap();
+        assert_eq!(full.channel(), Some(ChannelId::new(6)));
+        assert!(full.publisher.is_some());
+        assert!(parse(None, Some("6"), None).is_err());
+        assert!(parse(None, None, url).is_err());
+        assert!(parse(Some("5"), Some("0"), None).is_err());
     }
 }

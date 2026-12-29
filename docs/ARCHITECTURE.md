@@ -14,9 +14,11 @@ module, parsing its configuration, and forwarding the events it needs.
 | `rooms` | Voice arrivals, creation, movement, and cleanup orchestration |
 | `counters/config` | Optional polling and distinct channel targets |
 | `counters/source` | Endpoint/poll interval types and JSON/HTML adapters |
-| `counters/channels` | Renaming and rate-limit cooldown state |
+| `counters/channels` | The counter channels' names |
+| `label` | A voice channel's name as a line of text: renaming and rate-limit cooldown state |
 | `counters` | Polling and source snapshots |
-| `events` | The guild's next scheduled event and its sign-up count, polled from Discord |
+| `events` | The guild's next scheduled event and who signed up (Interested, or a click on the event channel), polled from Discord |
+| `events/signups` | The clicks per event and their versioned state file |
 | `events/publish` | Optional form POST of that event to another service |
 | `presence` | The activity line: its only writer, composing the event and the counts |
 | `moderation/config` | Optional guild and removable moderation-role configuration |

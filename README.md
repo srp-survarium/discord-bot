@@ -57,23 +57,48 @@ owned by `discord-bot`. Uncommitted changes to tracked files stop the deploy.
 ssh root@your-server journalctl -u discord-bot -f  # Follow the logs.
 ```
 
-## Event sign-ups in the activity
+## Event sign-ups
 
-People sign up with Discord's own events: a moderator creates one
-(**Create Event**), everyone else presses **Interested** on it, and Discord
-reminds them when it starts. The bot reads the server's events every 30
-seconds and leads its activity with the running one, else the next:
-`Game night in 5 h 20 min · 12 signed up · 14 online · 2 matches`. From the
-start on it says `now`. The name is the event's. The time is a countdown
-because an activity is the same text in every time zone.
+A moderator plans a game night as one of Discord's own events (**Create
+Event**; the dialog takes the time in their time zone). The bot reads the
+server's events every 30 seconds and shows the running one, else the next:
+
+- in its activity, before the counts:
+  `Game night in 5 h 20 min · 12 signed up · 14 online · 2 matches`;
+- as the name of a voice channel in the sidebar: `📅 in 5 h · 12 signed up`,
+  or `📅 no event planned`.
+
+Both are countdowns, because one text has to be right in every time zone;
+from the start on they say `now`. The exact time is Discord's to show, in each
+reader's own zone: on the event and in the bot's confirmations.
+
+People sign up either way, and count once:
+
+- **Clicking the event channel.** The bot puts them out of it at once, signs
+  them up for the next event and confirms it with a mention in the channel's
+  chat. A second click, or a click with nothing planned, only puts them out.
+- **Interested** on the event.
 
 ```dotenv
 DISCORD_EVENTS_GUILD_ID='your-server-id'
+DISCORD_EVENTS_CHANNEL_ID='event-voice-channel-id'
 ```
 
-The bot needs **View Channel** on an event's voice channel; an event held
-elsewhere needs nothing. `bash run.sh --check-events` prints the line
-without connecting to the gateway.
+The server ID alone enables the activity; the channel is optional. Give the
+bot **View Channel**, **Manage Channels**, **Connect**, **Move Members** and
+**Send Messages** on it; members need **View Channel** and **Connect**. Use a
+voice channel of its own: not a counter, not the voice-room entry channel.
+
+Discord allows a channel few renames, so the name follows at most once every
+five minutes and counts down in steps: days, then hours, then ten minutes in
+the last three hours. The activity is exact to the minute and follows a
+sign-up at once.
+
+Clicks are stored in `.signups.json` (`DISCORD_EVENTS_STATE_PATH`) until their
+event ends. Keep it across restarts and out of Git; an invalid file stops
+startup. `bash run.sh --check-events` prints the activity and the channel name
+without connecting to the gateway (Interested only: it does not read the
+clicks).
 
 To tell another service too, set both:
 

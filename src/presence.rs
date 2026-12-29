@@ -3,7 +3,7 @@
 //! server counts, each when its feature is on.
 use crate::{counters, events};
 use serenity::all::{ActivityData, Context, OnlineStatus};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 
 /// Discord's limit for an activity name.
@@ -40,12 +40,6 @@ fn shown(
     }
 }
 
-pub fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() as i64)
-}
-
 async fn changed<T>(receiver: &mut Option<watch::Receiver<T>>) {
     if let Some(receiver) = receiver
         && receiver.changed().await.is_ok()
@@ -58,7 +52,7 @@ async fn changed<T>(receiver: &mut Option<watch::Receiver<T>>) {
 pub fn start(
     mut gateway: watch::Receiver<Option<Context>>,
     mut counters: Option<watch::Receiver<counters::Snapshot>>,
-    mut events: Option<watch::Receiver<Option<events::Upcoming>>>,
+    mut events: Option<watch::Receiver<events::Snapshot>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         // An event's countdown changes with the clock alone.
@@ -75,9 +69,11 @@ pub fn start(
             let Some(ctx) = gateway.borrow().clone() else {
                 continue;
             };
-            let event = events.as_ref().and_then(|events| events.borrow().clone());
+            let event = events
+                .as_ref()
+                .and_then(|events| events.borrow().upcoming().cloned());
             let counts = counters.as_ref().map(|counters| *counters.borrow());
-            let shown = shown(counts, event.as_ref(), unix_now());
+            let shown = shown(counts, event.as_ref(), events::unix_now());
             if reconnected || published.as_ref() != Some(&shown) {
                 ctx.set_presence(shown.text.clone().map(ActivityData::watching), shown.status);
                 published = Some(shown);

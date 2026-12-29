@@ -4,47 +4,14 @@ use super::{
     config::{Metric, Targets},
     source::Stats,
 };
-use serenity::all::{ChannelId, ChannelType, EditChannel, Http};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use crate::label::Label;
+use serenity::all::Http;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-const RENAME_INTERVAL: Duration = Duration::from_secs(300);
-#[derive(Default)]
-enum RenameState {
-    #[default]
-    Fresh,
-    Attempted {
-        at: Instant,
-        published: Option<String>,
-    },
-}
-impl RenameState {
-    fn begin(&mut self, name: &str, now: Instant) -> bool {
-        let published = match self {
-            Self::Fresh => None,
-            Self::Attempted { at, published } => {
-                if published.as_deref() == Some(name) || now.duration_since(*at) < RENAME_INTERVAL {
-                    return false;
-                }
-                published.take()
-            }
-        };
-        *self = Self::Attempted { at: now, published };
-        true
-    }
-    fn succeeded(&mut self, name: String) {
-        if let Self::Attempted { published, .. } = self {
-            *published = Some(name);
-        }
-    }
-}
 struct Counter {
-    id: ChannelId,
+    label: Label,
     metric: Metric,
-    state: RenameState,
 }
 fn channel_name(stats: Option<Stats>, metric: Metric) -> String {
     match metric {
@@ -68,36 +35,9 @@ fn channel_name(stats: Option<Stats>, metric: Metric) -> String {
 }
 impl Counter {
     async fn update(&mut self, http: &Http, snapshot: Snapshot) {
-        if snapshot == Snapshot::Pending {
-            return;
-        }
-        let name = channel_name(snapshot.stats(), self.metric);
-        if !self.state.begin(&name, Instant::now()) {
-            return;
-        }
-        let result = async {
-            let channel = self
-                .id
-                .to_channel(http)
-                .await
-                .map_err(|_| "Cannot read counter channel")?
-                .guild()
-                .ok_or("Counter must be a server voice channel")?;
-            if channel.kind != ChannelType::Voice {
-                return Err("Counter must be a voice channel");
-            }
-            if channel.name != name {
-                self.id
-                    .edit(http, EditChannel::new().name(&name))
-                    .await
-                    .map_err(|_| "Cannot rename counter; check channel permissions")?;
-            }
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => self.state.succeeded(name),
-            Err(reason) => eprintln!("{reason}"),
+        if snapshot != Snapshot::Pending {
+            let name = channel_name(snapshot.stats(), self.metric);
+            self.label.show(http, name).await;
         }
     }
 }
@@ -106,9 +46,8 @@ pub async fn refresh(http: Arc<Http>, targets: Targets, mut snapshots: watch::Re
     let mut counters: Vec<_> = targets
         .into_entries()
         .map(|(id, metric)| Counter {
-            id,
+            label: Label::new(id),
             metric,
-            state: RenameState::default(),
         })
         .collect();
     if counters.is_empty() {
@@ -130,19 +69,6 @@ pub async fn refresh(http: Arc<Http>, targets: Targets, mut snapshots: watch::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_renames_retry_after_cooldown_successful_names_are_deduplicated() {
-        let now = Instant::now();
-        let mut state = RenameState::default();
-        assert!(state.begin("Online: 10", now));
-        assert!(!state.begin("Online: 10", now + Duration::from_secs(60)));
-        assert!(state.begin("Online: 10", now + RENAME_INTERVAL));
-        state.succeeded("Online: 10".into());
-        assert!(!state.begin("Online: 10", now + RENAME_INTERVAL * 2));
-        assert!(state.begin("Online: 12", now + RENAME_INTERVAL * 2));
-        assert!(!state.begin("unavailable", now + RENAME_INTERVAL * 2));
-        assert!(state.begin("unavailable", now + RENAME_INTERVAL * 3));
-    }
     #[test]
     fn zero_is_not_an_outage() {
         assert_eq!(

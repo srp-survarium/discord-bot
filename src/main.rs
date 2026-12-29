@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod config;
 mod counters;
+mod disk;
 mod events;
+mod label;
 mod moderation;
 mod presence;
 mod rooms;
@@ -22,6 +24,7 @@ use tokio::sync::watch;
 struct Handler {
     gateway: watch::Sender<Option<Context>>,
     rooms: Option<Arc<rooms::Rooms>>,
+    events: Option<Arc<events::Events>>,
 }
 #[async_trait]
 impl EventHandler for Handler {
@@ -46,6 +49,9 @@ impl EventHandler for Handler {
         }
     }
     async fn voice_state_update(&self, ctx: Context, old: Option<VoiceState>, new: VoiceState) {
+        if let Some(events) = &self.events {
+            events.voice_changed(&ctx.http, &new).await;
+        }
         if let Some(rooms) = &self.rooms {
             rooms.voice_changed(&ctx, old, new).await;
         }
@@ -111,10 +117,7 @@ async fn run() -> Result<(), String> {
     if matches!(command, Command::CheckEvents) {
         let events = events.ok_or("Set DISCORD_EVENTS_GUILD_ID to check the events")?;
         let http = serenity::all::Http::new(token.expose());
-        println!(
-            "{}",
-            events::check(&events, &http, presence::unix_now()).await?
-        );
+        println!("{}", events::check(&events, &http).await?);
         return Ok(());
     }
     let room_config = rooms::Config::parse(&env)?;
@@ -123,20 +126,39 @@ async fn run() -> Result<(), String> {
     {
         return Err("Counter channels cannot be the voice entry channel or category".into());
     }
+    if let Some(channel) = events.as_ref().and_then(events::Config::channel)
+        && (room_config
+            .as_ref()
+            .is_some_and(|rooms| rooms.layout.reserved(channel))
+            || counters
+                .as_ref()
+                .is_some_and(|counters| counters.targets.ids().any(|id| id == channel)))
+    {
+        return Err(
+            "The event channel cannot be a counter, the voice entry channel or its category".into(),
+        );
+    }
     let rooms = room_config
         .map(rooms::Rooms::open)
         .transpose()?
         .map(Arc::new);
-    let intents = if rooms.is_some() {
-        GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES
-    } else {
-        GatewayIntents::empty()
-    };
+    let mut intents = GatewayIntents::empty();
+    if rooms.is_some() {
+        intents |= GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    }
+    if events
+        .as_ref()
+        .is_some_and(|events| events.channel().is_some())
+    {
+        intents |= GatewayIntents::GUILD_VOICE_STATES;
+    }
+    let events = events.map(events::Events::open).transpose()?;
     let (sender, receiver) = watch::channel(None);
     let mut client = Client::builder(token.expose(), intents)
         .event_handler(Handler {
             gateway: sender,
             rooms: rooms.clone(),
+            events: events.as_ref().map(|(events, _)| events.clone()),
         })
         .await
         .map_err(|_| "Could not initialize Discord; check the token and network access")?;
@@ -149,9 +171,8 @@ async fn run() -> Result<(), String> {
         tasks.extend(polling);
         counts
     });
-    let events = events.map(|events| {
-        let (next, polling) = events::start(events, client.http.clone());
-        tasks.push(polling);
+    let events = events.map(|(events, next)| {
+        tasks.extend(events.start(client.http.clone()));
         next
     });
     if counters.is_some() || events.is_some() {
