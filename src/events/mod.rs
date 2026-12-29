@@ -3,7 +3,8 @@
 //! the bot's activity, a voice channel's name and, optionally, another
 //! service. The event is the bot's own daily one, or one of Discord's
 //! scheduled events. People sign up by clicking that voice channel, which lets
-//! nobody stay: it is a button; or with "Interested" on a Discord event.
+//! nobody stay: it is a button; with `/register`; or with "Interested" on a
+//! Discord event.
 mod publish;
 mod signups;
 
@@ -15,7 +16,8 @@ use chrono::{DateTime, Days, NaiveTime, TimeZone};
 use chrono_tz::Tz;
 use publish::Publisher;
 use serenity::all::{
-    ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Http, ScheduledEvent,
+    ChannelId, CommandInteraction, CreateAllowedMentions, CreateCommand, CreateInteractionResponse,
+    CreateInteractionResponseMessage, CreateMessage, GuildId, Http, ScheduledEvent,
     ScheduledEventId, ScheduledEventStatus, UserId, UserPagination, VoiceState,
 };
 use signups::{Clicks, EventKey, Store};
@@ -32,6 +34,8 @@ use tokio::{
 };
 
 const POLL: Duration = Duration::from_secs(30);
+/// The slash command that signs its sender up.
+const COMMAND: &str = "register";
 const NAME_CHARS: usize = 48;
 /// The most of an event's people Discord gives in one answer.
 const PAGE: u64 = 100;
@@ -236,6 +240,15 @@ struct Current {
     interested: BTreeSet<UserId>,
 }
 
+/// What a click did.
+#[derive(Debug, PartialEq, Eq)]
+enum Click {
+    NoEvent,
+    /// Signed up for it before, either way.
+    Already(Listed),
+    SignedUp(Listed),
+}
+
 #[derive(Default)]
 struct Book {
     clicks: Clicks,
@@ -257,11 +270,17 @@ impl Book {
         })
     }
 
-    /// A person clicked the event channel: the event they are new to, if any.
-    fn click(&mut self, user: UserId) -> Option<Listed> {
-        let current = self.current.as_ref()?;
-        let new = !current.interested.contains(&user) && self.clicks.add(current.event.key, user);
-        new.then(|| current.event.clone())
+    /// A person clicked the event channel or sent `/register`.
+    fn click(&mut self, user: UserId) -> Click {
+        let Some(current) = &self.current else {
+            return Click::NoEvent;
+        };
+        let event = current.event.clone();
+        if !current.interested.contains(&user) && self.clicks.add(event.key, user) {
+            Click::SignedUp(event)
+        } else {
+            Click::Already(event)
+        }
     }
 
     /// Discord's listing; whether clicks of an ended event were forgotten.
@@ -323,7 +342,8 @@ async fn read(
 pub struct Config {
     guild: GuildId,
     daily: Option<Daily>,
-    signup: Option<(ChannelId, PathBuf)>,
+    channel: Option<ChannelId>,
+    state_path: PathBuf,
     publisher: Option<Publisher>,
 }
 impl Config {
@@ -331,14 +351,7 @@ impl Config {
         env: &Environment<F>,
     ) -> ConfigResult<Option<Self>> {
         let publisher = Publisher::parse(env)?;
-        let signup = env
-            .optional::<ChannelId>("DISCORD_EVENTS_CHANNEL_ID")?
-            .map(|channel| {
-                let path = env
-                    .value("DISCORD_EVENTS_STATE_PATH")
-                    .unwrap_or_else(|| ".signups.json".into());
-                (channel, path.into())
-            });
+        let channel = env.optional::<ChannelId>("DISCORD_EVENTS_CHANNEL_ID")?;
         let daily = env
             .optional::<DailyAt>("DISCORD_EVENTS_DAILY_AT")?
             .map(|at| Daily {
@@ -349,10 +362,14 @@ impl Config {
             Some(guild) => Ok(Some(Self {
                 guild,
                 daily,
-                signup,
+                channel,
+                state_path: env
+                    .value("DISCORD_EVENTS_STATE_PATH")
+                    .unwrap_or_else(|| ".signups.json".into())
+                    .into(),
                 publisher,
             })),
-            None if daily.is_some() || signup.is_some() || publisher.is_some() => {
+            None if daily.is_some() || channel.is_some() || publisher.is_some() => {
                 Err("The other event settings require DISCORD_EVENTS_GUILD_ID".into())
             }
             None => Ok(None),
@@ -361,7 +378,7 @@ impl Config {
 
     /// The voice channel that shows the event and signs up whoever clicks it.
     pub fn channel(&self) -> Option<ChannelId> {
-        self.signup.as_ref().map(|(channel, _)| *channel)
+        self.channel
     }
 }
 
@@ -403,15 +420,11 @@ impl Health {
     }
 }
 
-struct SignUp {
-    channel: ChannelId,
-    store: Store,
-}
-
 pub struct Events {
     guild: GuildId,
     daily: Option<Daily>,
-    signup: Option<SignUp>,
+    channel: Option<ChannelId>,
+    store: Store,
     publisher: Option<Publisher>,
     book: Mutex<Book>,
     shown: watch::Sender<Snapshot>,
@@ -419,18 +432,13 @@ pub struct Events {
 
 impl Events {
     pub fn open(config: Config) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), &'static str> {
-        let (signup, clicks) = match config.signup {
-            Some((channel, path)) => {
-                let (store, clicks) = Store::open(path)?;
-                (Some(SignUp { channel, store }), clicks)
-            }
-            None => (None, Clicks::default()),
-        };
+        let (store, clicks) = Store::open(config.state_path)?;
         let (shown, receiver) = watch::channel(Snapshot::Pending);
         let events = Self {
             guild: config.guild,
             daily: config.daily,
-            signup,
+            channel: config.channel,
+            store,
             publisher: config.publisher,
             book: Mutex::new(Book {
                 clicks,
@@ -451,9 +459,7 @@ impl Events {
     }
 
     fn save(&self, book: &Book) {
-        if let Some(signup) = &self.signup
-            && let Err(reason) = signup.store.save(&book.clicks)
-        {
+        if let Err(reason) = self.store.save(&book.clicks) {
             eprintln!("{reason}");
         }
     }
@@ -470,14 +476,24 @@ impl Events {
         Ok(next)
     }
 
+    async fn sign_up(&self, user: UserId) -> Click {
+        let mut book = self.book.lock().await;
+        let click = book.click(user);
+        if matches!(click, Click::SignedUp(_)) {
+            self.save(&book);
+            self.show(book.upcoming());
+        }
+        click
+    }
+
     /// Someone in the event channel: put out at once and, with an event
     /// they had not signed up for, signed up and told so in the channel's chat.
     pub async fn voice_changed(&self, http: &Http, new: &VoiceState) {
-        let Some(signup) = &self.signup else {
+        let Some(channel) = self.channel else {
             return;
         };
         if new.guild_id != Some(self.guild)
-            || new.channel_id != Some(signup.channel)
+            || new.channel_id != Some(channel)
             || new.member.as_ref().is_some_and(|member| member.user.bot)
         {
             return;
@@ -490,29 +506,51 @@ impl Events {
         {
             eprintln!("Cannot put a person out of the event channel; check Move Members");
         }
-        let event = {
-            let mut book = self.book.lock().await;
-            let Some(event) = book.click(new.user_id) else {
-                return;
-            };
-            self.save(&book);
-            self.show(book.upcoming());
-            event
+        let Click::SignedUp(event) = self.sign_up(new.user_id).await else {
+            return;
         };
         let message = CreateMessage::new()
-            .content(confirmation(new.user_id, &event))
+            .content(format!(
+                "✅ <@{}> signed up for {}",
+                new.user_id,
+                time_of(&event)
+            ))
             .allowed_mentions(CreateAllowedMentions::new().users([new.user_id]));
-        if signup.channel.send_message(http, message).await.is_err() {
+        if channel.send_message(http, message).await.is_err() {
             eprintln!("Cannot confirm a sign-up in the event channel; check Send Messages");
+        }
+    }
+
+    /// Adds `/register` to the server, on every connection: only this
+    /// command, never the server's others.
+    pub async fn connected(&self, http: &Http) {
+        let command = CreateCommand::new(COMMAND).description("Sign up for the next event");
+        if self.guild.create_command(http, command).await.is_err() {
+            eprintln!("Could not add /{COMMAND}; check the server and the app's permissions");
+        }
+    }
+
+    /// `/register`: its sender is signed up and told so, alone.
+    pub async fn command(&self, http: &Http, command: &CommandInteraction) {
+        if command.guild_id != Some(self.guild) || command.data.name != COMMAND {
+            return;
+        }
+        let reply = reply(&self.sign_up(command.user.id).await);
+        let message = CreateInteractionResponseMessage::new()
+            .content(reply)
+            .ephemeral(true);
+        let response = CreateInteractionResponse::Message(message);
+        if command.create_response(http, response).await.is_err() {
+            eprintln!("Could not answer /{COMMAND}");
         }
     }
 
     pub fn start(self: &Arc<Self>, http: Arc<Http>) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
-        if let Some(signup) = &self.signup {
+        if let Some(channel) = self.channel {
             tasks.push(tokio::spawn(relabel(
                 http.clone(),
-                Label::new(signup.channel),
+                Label::new(channel),
                 self.shown.subscribe(),
             )));
         }
@@ -537,14 +575,21 @@ impl Events {
     }
 }
 
-/// Discord writes these timestamps in each reader's own time zone.
-fn confirmation(user: UserId, event: &Listed) -> String {
+/// The event and when it is. Discord writes these timestamps in each reader's
+/// own time zone.
+fn time_of(event: &Listed) -> String {
     match event.when {
-        When::Starts(start) => format!(
-            "✅ <@{user}> signed up for {}: <t:{start}:F> (<t:{start}:R>)",
-            event.name
-        ),
-        When::Running => format!("✅ <@{user}> signed up for {}, on now", event.name),
+        When::Starts(start) => format!("{}: <t:{start}:F> (<t:{start}:R>)", event.name),
+        When::Running => format!("{}, on now", event.name),
+    }
+}
+
+/// What `/register` answers.
+fn reply(click: &Click) -> String {
+    match click {
+        Click::NoEvent => "No event is planned.".into(),
+        Click::Already(event) => format!("You are already signed up for {}", time_of(event)),
+        Click::SignedUp(event) => format!("✅ You are signed up for {}", time_of(event)),
     }
 }
 
@@ -663,15 +708,17 @@ mod tests {
     #[test]
     fn a_person_counts_once_whether_they_clicked_pressed_interested_or_both() {
         let mut book = Book::default();
-        assert_eq!(book.click(user(7)), None);
+        assert_eq!(book.click(user(7)), Click::NoEvent);
         assert_eq!(book.upcoming(), None);
 
         let both = [discord(1), discord(2)].into();
         book.list(&both, current(1, When::Starts(500), &[7, 8]));
         assert_eq!(book.upcoming(), Some(upcoming(When::Starts(500), 2)));
-        assert_eq!(book.click(user(7)), None);
-        assert_eq!(book.click(user(9)).unwrap().when, When::Starts(500));
-        assert_eq!(book.click(user(9)), None);
+        assert!(matches!(book.click(user(7)), Click::Already(_)));
+        assert!(
+            matches!(book.click(user(9)), Click::SignedUp(event) if event.when == When::Starts(500))
+        );
+        assert!(matches!(book.click(user(9)), Click::Already(_)));
         assert_eq!(book.upcoming().unwrap().signed_up, 3);
 
         // The clicker presses Interested too, another leaves.
@@ -682,25 +729,31 @@ mod tests {
         let second = [discord(2)].into();
         assert!(book.list(&second, current(2, When::Starts(900), &[])));
         assert_eq!(book.upcoming().unwrap().signed_up, 0);
-        assert!(book.click(user(9)).is_some());
+        assert!(matches!(book.click(user(9)), Click::SignedUp(_)));
         assert!(book.list(&BTreeSet::new(), None));
         assert_eq!(book.upcoming(), None);
     }
 
     #[test]
-    fn a_confirmation_gives_the_time_in_the_readers_own_zone() {
+    fn the_answers_give_the_time_in_the_readers_own_zone() {
         let event = |when| Listed {
             key: discord(1),
             name: "Game night".into(),
             when,
         };
         assert_eq!(
-            confirmation(user(7), &event(When::Starts(1798912800))),
-            "✅ <@7> signed up for Game night: <t:1798912800:F> (<t:1798912800:R>)"
+            time_of(&event(When::Starts(1798912800))),
+            "Game night: <t:1798912800:F> (<t:1798912800:R>)"
+        );
+        assert_eq!(time_of(&event(When::Running)), "Game night, on now");
+        assert_eq!(reply(&Click::NoEvent), "No event is planned.");
+        assert_eq!(
+            reply(&Click::Already(event(When::Running))),
+            "You are already signed up for Game night, on now"
         );
         assert_eq!(
-            confirmation(user(7), &event(When::Running)),
-            "✅ <@7> signed up for Game night, on now"
+            reply(&Click::SignedUp(event(When::Running))),
+            "✅ You are signed up for Game night, on now"
         );
     }
 
@@ -774,18 +827,18 @@ mod tests {
         };
         let mut book = Book::default();
         list(&mut book, start - 7200);
-        assert!(book.click(user(7)).is_some());
+        assert!(matches!(book.click(user(7)), Click::SignedUp(_)));
         // The same person again, whatever they are called now.
-        assert_eq!(book.click(user(7)), None);
+        assert!(matches!(book.click(user(7)), Click::Already(_)));
         assert!(!list(&mut book, start + 1800));
-        assert!(book.click(user(8)).is_some());
+        assert!(matches!(book.click(user(8)), Click::SignedUp(_)));
         assert_eq!(book.upcoming(), Some(upcoming(When::Running, 2)));
         assert!(list(&mut book, start + 3600));
         assert_eq!(
             book.upcoming(),
             Some(upcoming(When::Starts(start + 86400), 0))
         );
-        assert!(book.click(user(7)).is_some());
+        assert!(matches!(book.click(user(7)), Click::SignedUp(_)));
     }
 
     /// A Discord event at another time stands beside the daily one: the

@@ -12,8 +12,8 @@ use config::{BotToken, Environment};
 use serenity::{
     Client,
     all::{
-        ConnectionStage, Context, EventHandler, GatewayIntents, Guild, Ready, ResumedEvent,
-        ShardStageUpdateEvent, UnavailableGuild, VoiceState,
+        ConnectionStage, Context, EventHandler, GatewayIntents, Guild, Interaction, Ready,
+        ResumedEvent, ShardStageUpdateEvent, UnavailableGuild, VoiceState,
     },
     async_trait,
 };
@@ -30,7 +30,15 @@ struct Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, _: Ready) {
         eprintln!("Discord connected");
-        self.gateway.send_replace(Some(ctx));
+        self.gateway.send_replace(Some(ctx.clone()));
+        if let Some(events) = &self.events {
+            events.connected(&ctx.http).await;
+        }
+    }
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        if let (Some(events), Interaction::Command(command)) = (&self.events, interaction) {
+            events.command(&ctx.http, &command).await;
+        }
     }
     async fn resume(&self, ctx: Context, _: ResumedEvent) {
         self.gateway.send_replace(Some(ctx.clone()));
