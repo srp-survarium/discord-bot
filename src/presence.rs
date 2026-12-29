@@ -6,9 +6,6 @@ use serenity::all::{ActivityData, Context, OnlineStatus};
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 
-/// Discord's limit for an activity name.
-const NAME_CHARS: usize = 128;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Shown {
     text: Option<String>,
@@ -31,7 +28,7 @@ fn shown(
         .chain(counts)
         .collect();
     Shown {
-        text: (!parts.is_empty()).then(|| parts.join(" · ").chars().take(NAME_CHARS).collect()),
+        text: (!parts.is_empty()).then(|| parts.join(" · ")),
         status: if counters == Some(counters::Snapshot::Unavailable) {
             OnlineStatus::Idle
         } else {
@@ -75,7 +72,7 @@ pub fn start(
             let counts = counters.as_ref().map(|counters| *counters.borrow());
             let shown = shown(counts, event.as_ref(), events::unix_now());
             if reconnected || published.as_ref() != Some(&shown) {
-                ctx.set_presence(shown.text.clone().map(ActivityData::watching), shown.status);
+                ctx.set_presence(shown.text.clone().map(ActivityData::custom), shown.status);
                 published = Some(shown);
             }
         }
@@ -100,7 +97,7 @@ mod tests {
         assert_eq!(
             text(Snapshot::Available(STATS)),
             Shown {
-                text: Some("9 online · 2 matches · 1 queued".into()),
+                text: Some("9 online · 2 matches".into()),
                 status: OnlineStatus::Online
             }
         );
@@ -115,35 +112,30 @@ mod tests {
         assert_eq!(shown(None, None, 0).text, None);
         let zero = Stats { online: 0, ..STATS };
         assert_ne!(text(Snapshot::Available(zero)), text(Snapshot::Unavailable));
-        let queued = Stats {
-            queued: Some(2),
+        let matches = Stats {
+            matches: Some(3),
             ..STATS
         };
         assert_ne!(
-            text(Snapshot::Available(queued)),
+            text(Snapshot::Available(matches)),
             text(Snapshot::Available(STATS))
         );
     }
 
     #[test]
     fn the_next_event_leads_and_stands_without_counts() {
-        let event = events::Upcoming::starting("Game night", 3600, 12);
+        let event = events::Upcoming::starting(3600, 12);
         assert_eq!(
             shown(Some(Snapshot::Available(STATS)), Some(&event), 0)
                 .text
                 .unwrap(),
-            "Game night in 1 h · 12 signed up · 9 online · 2 matches · 1 queued"
+            "in 1 h · 12 signed up · 9 online · 2 matches"
         );
         for counts in [None, Some(Snapshot::Pending)] {
             assert_eq!(
                 shown(counts, Some(&event), 3600).text.unwrap(),
-                "Game night now · 12 signed up"
+                "now · 12 signed up"
             );
         }
-        let long = events::Upcoming::starting(&"я".repeat(200), 0, 1);
-        assert_eq!(
-            shown(None, Some(&long), 0).text.unwrap().chars().count(),
-            NAME_CHARS
-        );
     }
 }
